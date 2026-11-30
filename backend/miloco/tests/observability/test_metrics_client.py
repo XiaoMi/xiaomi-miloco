@@ -1,3 +1,6 @@
+import asyncio
+import threading
+import time
 import uuid
 
 from miloco.observability.context import reset_trace_id, set_trace_id
@@ -37,6 +40,125 @@ def _make_device(cycle_id: str, did: str) -> DeviceTraceRecord:
         identity=IdentityTrace(ms=2.0),
         omni=OmniTrace(ms=5.0),
     )
+
+
+def test_cross_thread_publish_wakes_idle_loop_without_debug(tmp_path, monkeypatch):
+    from miloco.observability import metrics_client
+
+    monkeypatch.setattr(metrics_client, "_BUFFER_MAX", 1)
+    db = tmp_path / "obs.db"
+    client = MetricsClient(db)
+    loop = asyncio.new_event_loop()
+    loop.set_debug(False)
+    ready = threading.Event()
+
+    def run_loop():
+        asyncio.set_event_loop(loop)
+        try:
+            loop.run_until_complete(client.start())
+            loop.call_soon(ready.set)
+            loop.run_forever()
+        finally:
+            loop.close()
+
+    thread = threading.Thread(target=run_loop)
+    thread.start()
+    try:
+        assert ready.wait(timeout=2)
+        client.publish_event("thread_event", "worker", {}, trace_id="thread-trace")
+        deadline = time.monotonic() + 1
+        with connect(db) as connection:
+            while True:
+                rows = connection.execute(
+                    "SELECT event_type, trace_id FROM events"
+                ).fetchall()
+                if rows or time.monotonic() >= deadline:
+                    break
+                time.sleep(0.005)
+        assert rows == [("thread_event", "thread-trace")]
+    finally:
+        try:
+            asyncio.run_coroutine_threadsafe(client.stop(), loop).result(timeout=2)
+        finally:
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join(timeout=2)
+        assert not thread.is_alive()
+
+
+def test_scheduled_publish_drops_when_queue_is_full(tmp_path, caplog):
+    db = tmp_path / "obs.db"
+    client = MetricsClient(db, queue_maxsize=1)
+    loop = asyncio.new_event_loop()
+    try:
+        loop.run_until_complete(client.start())
+        client.publish_event("accepted", "thread", {}, trace_id=None)
+        client.publish_event("overflow", "thread", {}, trace_id=None)
+        loop.run_until_complete(asyncio.wait_for(client.flush(), timeout=1))
+        with connect(db) as connection:
+            assert connection.execute("SELECT event_type FROM events").fetchall() == [
+                ("accepted",)
+            ]
+        assert "metrics queue full" in caplog.text
+    finally:
+        loop.run_until_complete(client.stop())
+        loop.close()
+
+
+def test_publish_after_owner_loop_closed_drops_without_raising(tmp_path, caplog):
+    client = MetricsClient(tmp_path / "obs.db")
+    loop = asyncio.new_event_loop()
+    try:
+        loop.run_until_complete(client.start())
+        loop.run_until_complete(client.stop())
+    finally:
+        loop.close()
+
+    client.publish_event("late_event", "thread", {}, trace_id=None)
+
+    assert "metrics client stopped" in caplog.text
+
+
+async def test_flush_drains_cross_thread_publish_before_worker_starts(tmp_path):
+    db = tmp_path / "obs.db"
+    client = MetricsClient(db)
+    await client.start()
+    try:
+        thread = threading.Thread(
+            target=client.publish_event,
+            args=("before_flush", "thread", {}),
+        )
+        thread.start()
+        thread.join(timeout=1)
+        assert not thread.is_alive()
+        await client.flush()
+
+        with connect(db) as connection:
+            assert connection.execute("SELECT event_type FROM events").fetchall() == [
+                ("before_flush",)
+            ]
+    finally:
+        await asyncio.wait_for(client.stop(), timeout=1)
+
+
+async def test_stop_drains_cross_thread_publish_already_scheduled(tmp_path):
+    db = tmp_path / "obs.db"
+    client = MetricsClient(db)
+    await client.start()
+    await asyncio.sleep(0)
+    thread = threading.Thread(
+        target=client.publish_event,
+        args=("before_stop", "thread", {}),
+    )
+    thread.start()
+    thread.join(timeout=1)
+    assert not thread.is_alive()
+    await asyncio.wait_for(client.stop(), timeout=1)
+
+    with connect(db) as connection:
+        assert connection.execute("SELECT event_type FROM events").fetchall() == [
+            ("before_stop",)
+        ]
+    await asyncio.wait_for(client._queue.join(), timeout=1)
 
 
 async def test_publish_trace_writes_main_and_device_rows(tmp_path):

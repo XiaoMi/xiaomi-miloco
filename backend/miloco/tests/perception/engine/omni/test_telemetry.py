@@ -1,4 +1,9 @@
+import asyncio
+import json
 import struct
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 from miloco.perception.engine.omni import telemetry
@@ -132,6 +137,80 @@ def test_publish_omni_telemetry_writes_traceable_event_without_content(monkeypat
         "http_requests": [],
     }
     assert not {"prompt", "body", "response"} & event["payload"].keys()
+
+
+@pytest.mark.parametrize("debug", [True, False])
+@pytest.mark.parametrize("thread_loop", [True, False])
+def test_cross_thread_telemetry_keeps_metrics_consumer_running(
+    tmp_path, debug, thread_loop
+):
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import asyncio, runpy; "
+            f"namespace = runpy.run_path({__file__!r}); "
+            "asyncio.run(namespace['_check_cross_thread_telemetry']("
+            f"{str(tmp_path / 'obs.db')!r}, {debug!r}, {thread_loop!r}))",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+async def _check_cross_thread_telemetry(
+    db_path, debug, thread_loop
+):
+    from miloco.observability import context, metrics_client
+    from miloco.observability.metrics_db import connect
+
+    loop = asyncio.get_running_loop()
+    loop.set_debug(debug)
+    client = metrics_client.MetricsClient(Path(db_path))
+    metrics_client.set_metrics_client(client)
+    await client.start()
+    await asyncio.sleep(0)
+
+    def publish():
+        trace_token = context.set_trace_id("inference-trace")
+        device_token = context.set_device_context(
+            context.DeviceContext("device-trace", "camera-1", "living")
+        )
+        try:
+            telemetry.publish_omni_telemetry(
+                model="test-model", telemetry={"duration_ms": 12.0}
+            )
+        finally:
+            context.reset_device_context(device_token)
+            context.reset_trace_id(trace_token)
+
+    async def publish_async():
+        publish()
+
+    def publish_from_thread():
+        if thread_loop:
+            asyncio.run(publish_async())
+        else:
+            publish()
+
+    try:
+        await asyncio.to_thread(publish_from_thread)
+        client.publish_event("normal_after", "main-loop", {}, trace_id="main-trace")
+        await asyncio.wait_for(client.flush(), timeout=1)
+        with connect(db_path) as connection:
+            rows = connection.execute(
+                "SELECT event_type, trace_id, source, payload FROM events ORDER BY rowid"
+            ).fetchall()
+        assert [(row[0], row[1], row[2]) for row in rows] == [
+            ("omni_llm_telemetry", "inference-trace", "camera-1"),
+            ("normal_after", "main-trace", "main-loop"),
+        ]
+        assert json.loads(rows[0][3]) == {"model": "test-model", "duration_ms": 12.0}
+        await asyncio.wait_for(client.stop(), timeout=1)
+    finally:
+        metrics_client.set_metrics_client(None)
 
 
 def test_push_omni_trace_stores_telemetry():
