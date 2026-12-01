@@ -12,11 +12,9 @@
     "visualInputModeHint": "Both modes use the same visual frames; image mode sends the sequence as individual images.",
     "omniFps": "Frame Rate",
     "omniFpsHint": "Higher frame rate uses more resources",
-    "fastMode": "Fast Mode",
-    "fastModeHint": "Sliding window by window size and step; same-camera windows overlap and results are delivered as soon as they finish. Scheduling is fixed to per-camera while on.",
-    "fastWindow": "Window Size",
-    "fastStep": "Step",
-    "fastWindowHint": "Window is the visual span sent to omni; step is the trigger interval (must be ≤ window). Consecutive requests overlap by (window − step) seconds.",
+    "windowSec": "Window Size",
+    "stepSec": "Step",
+    "windowStepHint": "Window is the visual span sent to omni; step is the trigger interval (must be ≤ window). Consecutive requests overlap by (window − step) seconds.",
     "perceptionSchedule": {
       "label": "Perception Scheduling",
       "batch": "Batch",
@@ -25,7 +23,6 @@
       "unavailable": "Per-camera scheduling is not available on this server yet.",
       "pending": "The scheduling mode was saved but is not active yet. Try applying the settings again shortly."
     },
-    "windowSize": "Perception Window",
     "windowSizeUnit": "sec",
     "apply": "Apply Settings",
     "applying": "Applying…",

@@ -12,11 +12,9 @@
     "visualInputModeHint": "两种模式使用相同的画面帧；图片模式将连续帧逐张发送给模型。",
     "omniFps": "帧率",
     "omniFpsHint": "帧率越高，资源占用越多",
-    "fastMode": "快速模式",
-    "fastModeHint": "按窗口大小/步长滑窗，同相机窗口并发，omni 完成即投递结果。开启时调度固定为按相机处理。",
-    "fastWindow": "窗口大小",
-    "fastStep": "步长",
-    "fastWindowHint": "窗口 = 单次送 omni 的画面跨度；步长 = 触发间隔（必须 ≤ 窗口）。相邻请求重叠（窗口 − 步长）秒。",
+    "windowSec": "窗口大小",
+    "stepSec": "步长",
+    "windowStepHint": "窗口 = 单次送 omni 的画面跨度；步长 = 触发间隔（必须 ≤ 窗口）。相邻请求重叠（窗口 − 步长）秒。",
     "perceptionSchedule": {
       "label": "感知调度",
       "batch": "批量处理",
@@ -25,7 +23,6 @@
       "unavailable": "服务端暂未开放按相机调度。",
       "pending": "调度模式已保存，尚未生效。请稍后再次应用设置。"
     },
-    "windowSize": "感知窗口",
     "windowSizeUnit": "秒",
     "apply": "应用设置",
     "applying": "应用中…",

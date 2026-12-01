@@ -1603,16 +1603,12 @@ async def omni_health_stream():
 
 
 class PerceptionConfigBody(BaseModel):
-    # 快速模式预设开关：开启时按 fast_window_sec/fast_step_sec 滑窗 + per_camera
-    # 并发；关闭回到 4s/batch。会同步写预设的窗口/调度细节。
-    fast_mode: bool | None = None
     # 窗口大小（送 omni 的观察跨度）与步长（触发间隔）；步长必须 <= 窗口。
-    fast_window_sec: int | None = Field(default=None, ge=1, le=60)
-    fast_step_sec: int | None = Field(default=None, ge=1, le=60)
+    window_sec: int | None = Field(default=None, ge=1, le=60)
+    step_sec: int | None = Field(default=None, ge=1, le=60)
     video_short_edge: int | None = Field(default=None, ge=64, le=2160)
     omni_fps: int | None = Field(default=None, ge=1, le=30)
     omni_visual_input_mode: Literal["video", "image"] | None = None
-    window_size: int | None = Field(default=None, ge=1, le=60)
     schedule_mode: PerceptionScheduleMode | None = None
     # Smart Crop 用户开关。与 video_short_edge 正交:裁不裁看这个,多清晰看 video_short_edge。
     # 写进 perception.engine.crop_enhance.user_enabled;发版级开关 enabled 不由 API 写。
@@ -1662,17 +1658,15 @@ def _perception_config_payload() -> dict:
         )
         ce = CropEnhanceConfig()
     service = getattr(manager, "perception_service", None)
-    window_size_effective = service.window_size_effective if service is not None else None
+    step_sec_effective = service.step_sec_effective if service is not None else None
     return {
-        "fast_mode": s.perception.fast_mode,
-        "fast_window_sec": s.perception.fast_window_sec,
-        "fast_step_sec": s.perception.fast_step_sec,
         "video_short_edge": inp.get("video_short_edge", 512),
         "omni_fps": inp.get("omni_fps", 1),
         "omni_fps_effective": service.omni_fps_effective if service is not None else None,
         "omni_visual_input_mode": inp.get("omni_visual_input_mode", "video"),
-        "window_size": s.perception.collect.window_size,
-        "window_size_effective": window_size_effective,
+        "window_sec": s.perception.collect.window_sec,
+        "step_sec": s.perception.collect.step_sec,
+        "step_sec_effective": step_sec_effective,
         "schedule_mode": s.perception.schedule.mode,
         "schedule_available": service is not None and service.schedule_available,
         "schedule_effective": (
@@ -1718,30 +1712,12 @@ async def _save_perception_config(body: PerceptionConfigBody, current_user: str)
     if body.schedule_mode == "per_camera" and not payload["schedule_available"]:
         raise HTTPException(status_code=409, detail="schedule_not_available")
 
-    fast_window = (
-        body.fast_window_sec
-        if body.fast_window_sec is not None
-        else payload["fast_window_sec"]
+    window_sec = (
+        body.window_sec if body.window_sec is not None else payload["window_sec"]
     )
-    fast_step = (
-        body.fast_step_sec
-        if body.fast_step_sec is not None
-        else payload["fast_step_sec"]
-    )
-    fast_cfg_change = (
-        (body.fast_window_sec is not None and body.fast_window_sec != payload["fast_window_sec"])
-        or (body.fast_step_sec is not None and body.fast_step_sec != payload["fast_step_sec"])
-    )
-    fast_active = body.fast_mode if body.fast_mode is not None else payload["fast_mode"]
-    fast_apply = body.fast_mode is not None or (fast_cfg_change and fast_active)
-    if fast_step > fast_window:
-        raise HTTPException(
-            status_code=422, detail="fast_step_sec_must_le_fast_window_sec"
-        )
-    if fast_active and (body.fast_mode is not None or fast_cfg_change) and not payload["schedule_available"]:
-        # 快速模式依赖 per_camera 调度；没有 camera adapter 时直接拒绝，
-        # 避免写进一个「fast_mode=true 但实际 batch」的半生效状态。
-        raise HTTPException(status_code=409, detail="schedule_not_available")
+    step_sec = body.step_sec if body.step_sec is not None else payload["step_sec"]
+    if step_sec > window_sec:
+        raise HTTPException(status_code=422, detail="step_sec_must_le_window_sec")
 
     update: dict = {}
     if body.video_short_edge is not None:
@@ -1752,17 +1728,15 @@ async def _save_perception_config(body: PerceptionConfigBody, current_user: str)
         update.setdefault("perception", {}).setdefault("engine", {}).setdefault("input", {})[
             "omni_visual_input_mode"
         ] = body.omni_visual_input_mode
-    if body.window_size is not None:
-        update.setdefault("perception", {}).setdefault("collect", {})["window_size"] = body.window_size
+    if body.window_sec is not None:
+        update.setdefault("perception", {}).setdefault("collect", {})["window_sec"] = body.window_sec
+    if body.step_sec is not None:
+        update.setdefault("perception", {}).setdefault("collect", {})["step_sec"] = body.step_sec
     schedule_changed = body.schedule_mode is not None and body.schedule_mode != payload["schedule_mode"]
     mode_needs_apply = schedule_changed or (
         body.schedule_mode is not None and body.schedule_mode != payload["schedule_effective"]
     )
-    if fast_apply:
-        # 预设已经写进 update.schedule.mode；强制走 apply，让 runner 重启后切到
-        # per_camera/batch。
-        mode_needs_apply = True
-    if mode_needs_apply and body.schedule_mode is not None and not fast_apply:
+    if mode_needs_apply and body.schedule_mode is not None:
         update.setdefault("perception", {}).setdefault("schedule", {})["mode"] = body.schedule_mode
     if body.smart_crop_enabled is not None:
         update.setdefault("perception", {}).setdefault("engine", {}).setdefault("crop_enhance", {})[
@@ -1773,23 +1747,6 @@ async def _save_perception_config(body: PerceptionConfigBody, current_user: str)
         # get_settings() 现读,update_shared_config 已含 reset_settings,下个 cycle 即生效,
         # 不参与下方 restart_ok(不需要重启引擎)。
         update.setdefault("perception", {})["min_suggestion_urgency"] = body.min_suggestion_urgency
-    if body.fast_mode is not None:
-        update.setdefault("perception", {})["fast_mode"] = body.fast_mode
-    if body.fast_window_sec is not None:
-        update.setdefault("perception", {})["fast_window_sec"] = body.fast_window_sec
-    if body.fast_step_sec is not None:
-        update.setdefault("perception", {})["fast_step_sec"] = body.fast_step_sec
-    if fast_apply:
-        # 预设同时写两个方向：即使客户端只发 {"fast_mode": false}，也把窗口/调度
-        # 从快速预设显式写回旧值，避免 config.json 里残留 2s/per_camera。
-        if fast_active:
-            collect_preset = {"window_size": fast_step, "omni_lookback_sec": fast_window}
-            schedule_preset = {"mode": "per_camera", "max_windows_per_camera": 2}
-        else:
-            collect_preset = {"window_size": 4, "omni_lookback_sec": 0}
-            schedule_preset = {"mode": "batch", "max_windows_per_camera": 1}
-        update.setdefault("perception", {}).setdefault("collect", {}).update(collect_preset)
-        update.setdefault("perception", {}).setdefault("schedule", {}).update(schedule_preset)
     if update:
         # 帧率和窗长还要对比运行时值，让已保存但未生效的配置可用原值重试。
         effective_omni_fps = payload["omni_fps_effective"]
@@ -1797,17 +1754,18 @@ async def _save_perception_config(body: PerceptionConfigBody, current_user: str)
             body.omni_fps != payload["omni_fps"]
             or (effective_omni_fps is not None and body.omni_fps != effective_omni_fps)
         )
-        effective_window_size = payload["window_size_effective"]
+        effective_step_sec = payload["step_sec_effective"]
         window_needs_apply = (
-            body.window_size is not None and (
-                body.window_size != payload["window_size"]
-                or (effective_window_size is not None and body.window_size != effective_window_size)
+            (body.window_sec is not None and body.window_sec != payload["window_sec"])
+            or (
+                body.step_sec is not None
+                and (
+                    body.step_sec != payload["step_sec"]
+                    or (effective_step_sec is not None and body.step_sec != effective_step_sec)
+                )
             )
-        ) or fast_apply
-        if fast_apply:
-            target_mode = "per_camera" if fast_active else "batch"
-        else:
-            target_mode = body.schedule_mode or payload["schedule_mode"]
+        )
+        target_mode = body.schedule_mode or payload["schedule_mode"]
         if mode_needs_apply or window_needs_apply or omni_fps_needs_apply:
             saved = False
 

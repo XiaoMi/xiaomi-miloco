@@ -422,7 +422,7 @@ class PipelineProcessor:
         timeout_s = max(
             15.0,
             float(omni_timeout_s) * settings.schedule.max_windows_per_camera
-            + settings.collect.window_size,
+            + settings.collect.step_sec,
         )
 
         async def infer(

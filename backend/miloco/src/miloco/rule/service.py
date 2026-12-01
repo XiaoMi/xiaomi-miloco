@@ -484,7 +484,7 @@ async def init_rule_service(
 
     rule_repo = RuleRepo()
     rule_log_repo = RuleLogRepo()
-    sample_interval = get_settings().perception.collect.window_size
+    sample_interval = get_settings().perception.collect.step_sec
     task_record_service = TaskRecordService()
     rule_runner = RuleRunner(
         rules=rule_repo.get_all(enabled_only=False),

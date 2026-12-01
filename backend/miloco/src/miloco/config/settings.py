@@ -313,12 +313,14 @@ class RuleSettings(BaseModel):
 class PerceptionCollectSettings(BaseModel):
     """感知采集模块窗口参数。"""
 
-    window_size: int = Field(default=4, description="时间窗口大小（秒）")
-    # 送 omni 的视频回看秒数：只在快速模式下由 preset 置 4（2s 窗口 → 相邻请求
-    # 重叠 2s）；默认 0 = 关闭回看，沿用旧行为。只影响 omni 视频，gate/identity
-    # 始终只吃 window_size 的新窗口。
-    omni_lookback_sec: int = Field(
-        default=0, description="omni 视频回看秒数（0 关闭；快速模式为 4s）"
+    # 窗口大小 = 送 omni 的观察跨度（秒）；步长 = 触发间隔（秒，<= 窗口）。
+    # 相邻请求重叠 (window_sec - step_sec) 秒；帧数 ≈ window_sec × omni_fps。
+    # gate/identity 始终只吃 step_sec 的新窗口，不回看。
+    window_sec: int = Field(
+        default=4, ge=1, le=60, description="窗口大小（秒，送 omni 的观察跨度）"
+    )
+    step_sec: int = Field(
+        default=2, ge=1, le=60, description="步长（秒，触发间隔，必须 <= 窗口大小）"
     )
     max_windows: int = Field(default=3, description="最大待处理窗口数")
     settle_ms: int = Field(default=500, description="等待慢轨道的宽限期（毫秒）")
@@ -326,38 +328,27 @@ class PerceptionCollectSettings(BaseModel):
         default="clear", description="窗口满载处理策略（drop/clear/keep）"
     )
 
+    @model_validator(mode="after")
+    def _step_le_window(self) -> "PerceptionCollectSettings":
+        if self.step_sec > self.window_sec:
+            raise ValueError("step_sec must be <= window_sec")
+        return self
+
 
 PerceptionScheduleMode = Literal["batch", "per_camera"]
 
 
 class PerceptionScheduleSettings(BaseModel):
-    mode: PerceptionScheduleMode = "batch"
+    mode: PerceptionScheduleMode = "per_camera"
     # 同时参与调度的相机数上限（每台相机另有 max_windows_per_camera 个在飞窗）。
     max_concurrent_cameras: int = Field(default=4, ge=1, le=16)
     # 单台相机同时在飞的窗口数上限；N 窗 omni 未返回时最多再发 N 个窗口的请求。
-    max_windows_per_camera: int = Field(default=1, ge=1, le=8)
+    max_windows_per_camera: int = Field(default=2, ge=1, le=8)
 
 
 class PerceptionSettings(BaseModel):
     """感知管线相关配置。"""
 
-    fast_mode: bool = Field(
-        default=False,
-        description=(
-            "快速模式：按「窗口大小 + 步长」滑窗 + 同相机窗口并发（omni 完成即投递）。"
-            "开启时按 fast_window_sec/fast_step_sec 写 collect.omni_lookback_sec/"
-            "collect.window_size，并切 per_camera + max_windows_per_camera=2；"
-            "关闭回到 4s/batch 旧行为。"
-        ),
-    )
-    # 快速模式的两个旋钮：窗口 = 送 omni 的观察跨度（秒），步长 = 触发间隔（秒）。
-    # 步长必须 <= 窗口；连续请求重叠 (窗口 - 步长) 秒。
-    fast_window_sec: int = Field(
-        default=4, ge=1, le=60, description="快速模式窗口大小（秒，送 omni 的观察跨度）"
-    )
-    fast_step_sec: int = Field(
-        default=2, ge=1, le=60, description="快速模式步长（秒，触发间隔，必须 <= 窗口大小）"
-    )
     log_ttl: int = Field(default=30, description="感知日志保留天数")
     min_suggestion_urgency: Literal["low", "medium", "high"] = Field(
         default="low",
@@ -418,24 +409,6 @@ class PerceptionSettings(BaseModel):
             "本地开发/调试可开,上线环境保持默认关。"
         ),
     )
-
-    @model_validator(mode="after")
-    def _apply_fast_mode_preset(self) -> "PerceptionSettings":
-        """快速模式是一组预设：开启时覆盖窗口/回看/调度三处细节。
-
-        预设只在 ``fast_mode`` 为 true 时生效；关闭时保留用户显式配置（默认值
-        本身是 4s/batch 的旧行为）。UI 在快速模式下会置灰窗口/调度控件，避免
-        「改了也被预设覆盖」的错觉。
-        """
-        if self.fast_step_sec > self.fast_window_sec:
-            raise ValueError("fast_step_sec must be <= fast_window_sec")
-        if self.fast_mode:
-            self.collect.window_size = self.fast_step_sec
-            self.collect.omni_lookback_sec = self.fast_window_sec
-            self.schedule.mode = "per_camera"
-            self.schedule.max_windows_per_camera = 2
-        return self
-
 
 class PerfRetentionSettings(BaseModel):
     """observability 数据保留天数。"""

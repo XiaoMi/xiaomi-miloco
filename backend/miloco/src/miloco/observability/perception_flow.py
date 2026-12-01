@@ -1528,7 +1528,7 @@ def _current_config_snapshot() -> PerceptionFlowConfigSnapshot:
         input_config = engine.get("input", {})
         gate_config = engine.get("gate", {})
         return PerceptionFlowConfigSnapshot(
-            window_size_sec=settings.perception.collect.window_size,
+            window_size_sec=settings.perception.collect.window_sec,
             max_windows=settings.perception.collect.max_windows,
             full_action=settings.perception.collect.full_action,
             pipeline_fps=input_config.get("fps", 3),

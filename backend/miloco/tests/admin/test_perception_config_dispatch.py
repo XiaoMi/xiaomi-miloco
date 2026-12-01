@@ -25,7 +25,7 @@ def client(tmp_path, monkeypatch):
             {
                 "perception": {
                     "engine": {"input": {"omni_fps": 1, "video_short_edge": 512}},
-                    "collect": {"window_size": 8},
+                    "collect": {"window_sec": 8, "step_sec": 8},
                     # 默认已切 per_camera；本文件钉的是 batch 下的调度应用逻辑，
                     # 显式写 batch 避免被全局默认值带走。
                     "schedule": {"mode": "batch"},
@@ -39,7 +39,7 @@ def client(tmp_path, monkeypatch):
     svc = MagicMock()
     svc.schedule_available = False
     svc.schedule_mode = "batch"
-    svc.window_size_effective = None
+    svc.step_sec_effective = None
     svc.omni_fps_effective = 1
 
     async def apply(mode, save, *, restart_window, omni_fps):
@@ -87,8 +87,8 @@ def test_schedule_can_be_enabled_and_disabled(client):
     ("settings", "restart_window", "omni_fps"),
     [
         ({"omni_fps": 2}, False, 2),
-        ({"window_size": 12}, True, None),
-        ({"omni_fps": 2, "window_size": 12}, True, 2),
+        ({"window_sec": 12}, True, None),
+        ({"omni_fps": 2, "window_sec": 12}, True, 2),
     ],
 )
 def test_apply_uses_only_requested_runtime_changes(client, settings, restart_window, omni_fps):
@@ -101,66 +101,33 @@ def test_apply_uses_only_requested_runtime_changes(client, settings, restart_win
     )
 
 
-def test_fast_mode_preset_restarts_window_and_schedule(client):
+def test_window_step_changes_restart_window(client):
     c, svc = client
     svc.schedule_available = True
 
-    resp = c.put("/api/admin/perception-config", json={"fast_mode": True})
+    resp = c.put(
+        "/api/admin/perception-config",
+        json={"window_sec": 6, "step_sec": 3},
+    )
     assert resp.status_code == 200
     data = resp.json()["data"]
-    assert data["fast_mode"] is True
-    assert (data["fast_window_sec"], data["fast_step_sec"]) == (4, 2)
-    assert data["window_size"] == 2
-    assert data["schedule_mode"] == "per_camera"
+    assert data["restart_ok"] is True
+    assert (data["window_sec"], data["step_sec"]) == (6, 3)
     call = svc.apply_schedule_config.await_args_list[-1]
-    assert call.args[0] == "per_camera"
+    assert call.args[0] == "batch"
     assert call.kwargs["restart_window"] is True
     assert call.kwargs["omni_fps"] is None
 
-    resp = c.put("/api/admin/perception-config", json={"fast_mode": False})
-    assert resp.status_code == 200
-    data = resp.json()["data"]
-    assert data["fast_mode"] is False
-    assert data["window_size"] == 4
-    assert data["schedule_mode"] == "batch"
 
-
-def test_fast_mode_window_and_step_are_configurable(client):
-    c, svc = client
-    svc.schedule_available = True
-    assert c.put("/api/admin/perception-config", json={"fast_mode": True}).status_code == 200
-
-    resp = c.put(
-        "/api/admin/perception-config",
-        json={"fast_window_sec": 6, "fast_step_sec": 3},
-    )
-    assert resp.status_code == 200
-    data = resp.json()["data"]
-    assert (data["fast_window_sec"], data["fast_step_sec"]) == (6, 3)
-    assert data["window_size"] == 3  # step → collect.window_size
-    assert data["fast_mode"] is True
-    call = svc.apply_schedule_config.await_args_list[-1]
-    assert call.args[0] == "per_camera"
-    assert call.kwargs["restart_window"] is True
-
-
-def test_fast_mode_step_must_not_exceed_window(client):
+def test_step_must_not_exceed_window(client):
     c, svc = client
     svc.schedule_available = True
     resp = c.put(
         "/api/admin/perception-config",
-        json={"fast_mode": True, "fast_window_sec": 2, "fast_step_sec": 4},
+        json={"window_sec": 2, "step_sec": 4},
     )
     assert resp.status_code == 422
-    assert resp.json()["detail"] == "fast_step_sec_must_le_fast_window_sec"
-
-
-def test_fast_mode_requires_camera_scheduling(client):
-    c, svc = client
-    svc.schedule_available = False
-    resp = c.put("/api/admin/perception-config", json={"fast_mode": True})
-    assert resp.status_code == 409
-    assert resp.json()["detail"] == "schedule_not_available"
+    assert resp.json()["detail"] == "step_sec_must_le_window_sec"
 
 
 def test_video_short_edge_only_neither_path(client):
@@ -295,11 +262,11 @@ async def test_settings_during_shutdown_return_retryable_response_without_saving
     processor.seal_inference()
     settings = "/api/admin/perception-config"
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
-        response = await c.put(settings, json={"omni_fps": 2, "window_size": 12})
+        response = await c.put(settings, json={"omni_fps": 2, "window_sec": 12})
         assert response.status_code == 409
         assert response.json()["detail"] == "schedule_stop_deferred"
         data = (await c.get(settings)).json()["data"]
-        assert (data["omni_fps"], data["omni_fps_effective"], data["window_size"]) == (1, 1, 8)
+        assert (data["omni_fps"], data["omni_fps_effective"], data["step_sec"]) == (1, 1, 8)
 
 
 @pytest.mark.parametrize("bad", [0, 1, 32, 63])
@@ -386,7 +353,7 @@ def test_smart_crop_gates_non_bool_match_runtime(client, tmp_path):
                         "input": {"omni_fps": 1, "video_short_edge": 512},
                         "crop_enhance": {"enabled": "false", "user_enabled": True},
                     },
-                    "collect": {"window_size": 8},
+                    "collect": {"window_sec": 8, "step_sec": 8},
                 }
             }
         ),
@@ -419,7 +386,7 @@ def test_crop_enhance_non_mapping_keeps_endpoint_alive(client, tmp_path, bad):
                         "input": {"omni_fps": 1, "video_short_edge": 512},
                         "crop_enhance": bad,
                     },
-                    "collect": {"window_size": 8},
+                    "collect": {"window_sec": 8, "step_sec": 8},
                 }
             }
         ),
@@ -446,7 +413,7 @@ def test_input_block_non_mapping_keeps_endpoint_alive(client, tmp_path):
     c, _svc = client
     (tmp_path / "config.json").write_text(
         _json.dumps(
-            {"perception": {"engine": {"input": "512"}, "collect": {"window_size": 8}}}
+            {"perception": {"engine": {"input": "512"}, "collect": {"window_sec": 8, "step_sec": 8}}}
         ),
         encoding="utf-8",
     )

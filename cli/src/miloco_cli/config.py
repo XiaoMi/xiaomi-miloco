@@ -231,30 +231,15 @@ _SCHEMA_PATHS: dict[str, tuple[type, Any, str]] = {
         "故靠本命令默认的顺手重启生效；带 --no-restart 则改了等于没改）。本命令写的是 "
         "config.json，本机从此固定读它，后续发版改 yaml 对本机不再生效",
     ),
-    "perception.fast_mode": (
-        bool,
-        False,
-        "快速模式：按窗口大小/步长滑窗 + 同相机窗口并发；开启会覆盖窗口/调度细节，重启生效",
-    ),
-    "perception.fast_window_sec": (
+    "perception.collect.window_sec": (
         int,
         4,
-        "快速模式窗口大小（秒，送 omni 的观察跨度），重启生效",
+        "窗口大小（秒，送 omni 的观察跨度），重启生效",
     ),
-    "perception.fast_step_sec": (
+    "perception.collect.step_sec": (
         int,
         2,
-        "快速模式步长（秒，触发间隔，必须 <= 窗口大小），重启生效",
-    ),
-    "perception.collect.window_size": (
-        int,
-        4,
-        "感知窗口时长（秒），重启生效",
-    ),
-    "perception.collect.omni_lookback_sec": (
-        int,
-        0,
-        "送 omni 的视频回看秒数（0 关闭；快速模式由 preset 置 4），重启生效",
+        "步长（秒，触发间隔，必须 <= 窗口大小），重启生效",
     ),
     # 实验性功能开关（与 backend FeaturesSettings 对齐；住户在 web 显式开启，也可用本命令）
     "features.pet_recognition": (

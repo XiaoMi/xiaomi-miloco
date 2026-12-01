@@ -239,7 +239,7 @@ def remap_bbox_norm_to_crop(
     → 只向外扩展 → 只放大的最小面积约束,所以 track 最后一次匹配上检测的那一帧只要还落在
     本窗内,该框就在并集里。但不当作前置条件依赖:这条相容性靠的是「一窗的帧数 > track
     coasting 上限」这个数值关系,而它由两个可调旋钮决定 —— 窗长是采集侧的
-    ``perception.collect.window_size``(设置接口可写、采集循环拿它当 tick 周期),存活上限
+    ``perception.collect.step_sec``(设置接口可写、采集循环拿它当 tick 周期),存活上限
     是 ``identity_engine.deep_sort.max_age_sec``。**此处不写它们当前的取值**:写了就会随
     调参失真,要确认时按这两个旋钮现算。即便关系成立它也不是不变式 —— 短窗(启动首窗、丢帧)照样能让末帧框比并集更旧;
     且两侧终究是不同对象(track 状态框 vs 原始检测框)。故此处一律 clamp,换算后退化

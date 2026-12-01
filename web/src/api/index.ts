@@ -824,20 +824,15 @@ export type OmniVisualInputMode = "video" | "image";
 export type PerceptionScheduleMode = "batch" | "per_camera";
 
 export interface PerceptionConfig {
-  /** 快速模式：按「窗口大小 + 步长」滑窗 + 同相机窗口并发（完成即投递）。
-   *  开启时后端按 fast_window_sec/fast_step_sec 写 collect 窗口并切 per_camera；
-   *  老后端不返此字段。 */
-  fast_mode?: boolean;
-  /** 快速模式窗口大小（秒，送 omni 的观察跨度）。 */
-  fast_window_sec?: number;
-  /** 快速模式步长（秒，触发间隔，必须 <= 窗口大小）。 */
-  fast_step_sec?: number;
   video_short_edge: number;
   omni_fps: number;
   omni_fps_effective?: number | null;
   omni_visual_input_mode: OmniVisualInputMode;
-  window_size: number;
-  window_size_effective?: number | null;
+  /** 窗口大小（秒，送 omni 的观察跨度）。 */
+  window_sec: number;
+  /** 步长（秒，触发间隔，必须 <= 窗口大小）。 */
+  step_sec: number;
+  step_sec_effective?: number | null;
   schedule_mode?: PerceptionScheduleMode;
   schedule_available?: boolean;
   schedule_effective?: PerceptionScheduleMode;
@@ -875,7 +870,7 @@ export type UpdatePerceptionConfigResult = PerceptionConfig & {
 export async function updatePerceptionConfig(
   input: Partial<
     Omit<PerceptionConfig,
-      "smart_crop_available" | "schedule_available" | "schedule_effective" | "window_size_effective" | "omni_fps_effective">
+      "smart_crop_available" | "schedule_available" | "schedule_effective" | "step_sec_effective" | "omni_fps_effective">
   >,
 ): Promise<UpdatePerceptionConfigResult> {
   const r = await apiFetch<{ code: number; data: UpdatePerceptionConfigResult }>(

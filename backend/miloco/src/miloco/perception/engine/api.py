@@ -926,7 +926,7 @@ class PerceptionEngine(BasePerceptionEngine):
         IdentityEngine 的帧数派生量。fps 必须从 base 重算（见 __init__ self._base_fps）。
 
         「不丢 track」仅对 omni_fps-only 变更成立：本路径不停 runner、不重建实例，故活
-        跃 track 状态原样保留；若同时改 window_size，runner 会走
+        跃 track 状态原样保留；若同时改 step_sec/window_sec，runner 会走
         stop→start，track 会随重启丢失（那是 window 变更的固有代价，非本路径）。
         """
         from dataclasses import replace

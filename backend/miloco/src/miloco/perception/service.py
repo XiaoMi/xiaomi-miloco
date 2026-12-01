@@ -127,8 +127,8 @@ class PerceptionService:
         await self._run_lifecycle(soft_stop, bounded_lock=False)
 
     @property
-    def window_size_effective(self) -> int | None:
-        return self._engine.window_size_effective
+    def step_sec_effective(self) -> int | None:
+        return self._engine.step_sec_effective
 
     @property
     def omni_fps_effective(self) -> int | None:

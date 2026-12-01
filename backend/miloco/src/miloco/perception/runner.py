@@ -46,7 +46,7 @@ class PerceptionRunner:
         self._pipeline = pipeline
         self._log_repo = log_repo
 
-        self._collect_interval = get_settings().perception.collect.window_size
+        self._collect_interval = get_settings().perception.collect.step_sec
         self._is_running = False
         self._perception_task: asyncio.Task | None = None
         self._sync_devices_task: asyncio.Task | None = None
@@ -64,7 +64,7 @@ class PerceptionRunner:
         return self._is_running
 
     @property
-    def window_size_effective(self) -> int | None:
+    def step_sec_effective(self) -> int | None:
         return self._collect_interval if self._is_running else None
 
     @property
@@ -144,8 +144,8 @@ class PerceptionRunner:
         self._is_running = True
 
         # 重启时重读窗口时长（config 可能在停止期间被改）——__init__ 只读一次，
-        # 不重读会导致「应用设置」改了 window_size 后引擎仍按旧值跑。
-        self._collect_interval = get_settings().perception.collect.window_size
+        # 不重读会导致「应用设置」改了 step_sec/window_sec 后引擎仍按旧值跑。
+        self._collect_interval = get_settings().perception.collect.step_sec
 
         # worker 的每次启动使用独立线程和事件循环，旧线程尚在退出也不阻塞新一代。
         if not self._inference_worker.is_running:
