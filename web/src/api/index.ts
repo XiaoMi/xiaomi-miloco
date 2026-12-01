@@ -828,11 +828,11 @@ export interface PerceptionConfig {
   omni_fps: number;
   omni_fps_effective?: number | null;
   omni_visual_input_mode: OmniVisualInputMode;
-  /** 窗口大小（秒，送 omni 的观察跨度）。 */
-  window_sec: number;
-  /** 步长（秒，触发间隔，必须 <= 窗口大小）。 */
-  step_sec: number;
-  step_sec_effective?: number | null;
+  /** 感知窗口/触发周期（秒，沿用原语义）。 */
+  window_size: number;
+  window_size_effective?: number | null;
+  /** 窗口之前的额外回看时长（秒，0=关闭）。 */
+  replay_size: number;
   schedule_mode?: PerceptionScheduleMode;
   schedule_available?: boolean;
   schedule_effective?: PerceptionScheduleMode;
@@ -870,7 +870,7 @@ export type UpdatePerceptionConfigResult = PerceptionConfig & {
 export async function updatePerceptionConfig(
   input: Partial<
     Omit<PerceptionConfig,
-      "smart_crop_available" | "schedule_available" | "schedule_effective" | "step_sec_effective" | "omni_fps_effective">
+      "smart_crop_available" | "schedule_available" | "schedule_effective" | "window_size_effective" | "omni_fps_effective">
   >,
 ): Promise<UpdatePerceptionConfigResult> {
   const r = await apiFetch<{ code: number; data: UpdatePerceptionConfigResult }>(

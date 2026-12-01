@@ -81,11 +81,12 @@ perception:
   log_ttl: 30                  # 感知日志保留天数
   tier_u_dump_enable: false    # POST /api/identity/pool/dump 调试端点开关（生产保持 false，本地调试可设 true）
   collect:
-    # 窗口大小 = 送 omni 的观察跨度（秒）；步长 = 触发间隔（秒，必须 <= 窗口）。
-    # 连续请求重叠 (window_sec - step_sec) 秒；帧数 ≈ window_sec × omni_fps。
-    # gate/identity 仍只吃 step_sec 的新窗口，不回看。
-    window_sec: 4
-    step_sec: 2
+    # 沿用原语义：window_size = 感知窗口 / 触发周期（秒）；
+    # replay_size = 窗口之前的额外回看（秒，默认 0 = 不回看）。
+    # omni 观察跨度 = window_size + replay_size；相邻请求重叠 replay_size 秒；
+    # 帧数 ≈ (window_size + replay_size) × omni_fps。gate/identity 只吃 window_size。
+    window_size: 4
+    replay_size: 0
     max_windows: 3           # 最大待处理窗口数
     settle_ms: 500           # 等待慢轨道的宽限期（毫秒）
     full_action: "clear"     # 窗口满载处理策略：drop | clear | keep

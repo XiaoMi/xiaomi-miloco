@@ -149,7 +149,7 @@ class DeviceData:
     decode_audio_avg_ms: float = 0.0
 
     # 送 omni 的视频回看（最近 N 秒，跨若干已 drain 窗口）。只用于 omni 视频；
-    # gate/tracker/identity 始终只消费上面的 ``video``（当前 step_sec 新窗），
+    # gate/tracker/identity 始终只消费上面的 ``video``（当前 window_size 新窗），
     # 避免重叠帧被 tracker 重复消费。空列表 = 不回看，沿用原 omni 抽帧路径。
     omni_lookback: list[DecodedVideoFrame] = field(default_factory=list)
     omni_lookback_start_unix_ms: int = 0

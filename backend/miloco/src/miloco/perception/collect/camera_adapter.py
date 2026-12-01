@@ -469,8 +469,10 @@ class CameraDeviceAdapter(BaseDeviceAdapter):
         physical_did, channel = split_channel_did(did)
 
         # _drained 保留量必须覆盖：omni 回看跨的窗数 + 同相机在飞窗数（按序处理积压时，
-        # 最旧在飞窗的回看仍要能取到）。默认 4s/2s + 2 = 4 个窗。
-        lookback_windows = math.ceil(collect_cfg.window_sec / collect_cfg.step_sec)
+        # 最旧在飞窗的回看仍要能取到）。默认 4s/0 + 2 = 3 个窗；2s/2 + 2 = 4 个窗。
+        lookback_windows = math.ceil(
+            (collect_cfg.window_size + collect_cfg.replay_size) / collect_cfg.window_size
+        )
         inflight_windows = get_settings().perception.schedule.max_windows_per_camera
         buffer_max_windows = max(
             collect_cfg.max_windows, lookback_windows + inflight_windows
@@ -479,7 +481,7 @@ class CameraDeviceAdapter(BaseDeviceAdapter):
             did=did,
             sync_buffer=MultiTrackSyncBuffer(
                 track_names=_CAMERA_TRACKS,
-                window_ms=collect_cfg.step_sec * 1000,
+                window_ms=collect_cfg.window_size * 1000,
                 max_windows=buffer_max_windows,
                 on_window_ready=self._on_window_ready,
                 window_settle_ms=collect_cfg.settle_ms,
@@ -594,8 +596,11 @@ class CameraDeviceAdapter(BaseDeviceAdapter):
         return out
 
     def _omni_lookback(self, state, end_wall_ms: int) -> tuple[list, int, int]:
-        """取 ``[end - window_sec, end]`` 的视频片段；窗口是 omni 观察跨度。"""
-        lookback_ms = get_settings().perception.collect.window_sec * 1000
+        """取 ``[end - (window_size + replay_size), end]`` 的视频片段。"""
+        lookback_ms = (
+            get_settings().perception.collect.window_size
+            + get_settings().perception.collect.replay_size
+        ) * 1000
         if lookback_ms <= 0:
             return [], 0, 0
         start_wall_ms = end_wall_ms - lookback_ms
@@ -645,7 +650,7 @@ class CameraDeviceAdapter(BaseDeviceAdapter):
                 return None
             return self._device_data_from_ready(state, ready)
         else:
-            collect_ms = get_settings().perception.collect.step_sec * 1000
+            collect_ms = get_settings().perception.collect.window_size * 1000
             tracks = state.sync_buffer.peek_latest(duration_ms=collect_ms)
             if tracks is None or not any(tracks.values()):
                 return None

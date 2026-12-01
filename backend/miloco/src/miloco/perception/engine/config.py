@@ -16,12 +16,12 @@ class InputConfig:
     # 关系: omni 视频在 pipeline 内由 fps 帧再下采到 omni_fps(见 pipeline._downsample_for_omni)。
     fps: int = 3
     omni_fps: int = 1
-    # 送 omni 的视频回看秒数（由 perception.collect.window_sec 注入；
-    # 快速模式 4，关闭 0）。与 step_sec 无关：每窗请求带最近 N 秒画面。
+    # 送 omni 的视频回看秒数（由 perception.collect.window_size + replay_size 注入；
+    # 快速模式 4，关闭 0）。与 replay_size 无关：每窗请求带最近 N 秒画面。
     omni_lookback_sec: int = 4
-    # 单窗时长(秒)。必须与 perception.collect.step_sec 一致：驱动 frame_index stride
+    # 单窗时长(秒)。必须与 perception.collect.window_size 一致：驱动 frame_index stride
     # (fps × period_sec)、IdentityEngine 的 frames_per_window 与 pending-speech 轮数。
-    period_sec: int = 2
+    period_sec: int = 4
     audio_overlap_ms: int = (
         100  # overlap window to reduce audio truncation at boundaries
     )

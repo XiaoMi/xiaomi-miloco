@@ -31,7 +31,7 @@ async def get_perception_flow(
         raise HTTPException(503, "perception flow diagnostics unavailable")
 
     stale_after_sec = max(
-        2 * get_settings().perception.collect.step_sec,
+        2 * get_settings().perception.collect.window_size,
         30,
     )
     graph = build_perception_flow_graph(

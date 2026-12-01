@@ -313,26 +313,21 @@ class RuleSettings(BaseModel):
 class PerceptionCollectSettings(BaseModel):
     """感知采集模块窗口参数。"""
 
-    # 窗口大小 = 送 omni 的观察跨度（秒）；步长 = 触发间隔（秒，<= 窗口）。
-    # 相邻请求重叠 (window_sec - step_sec) 秒；帧数 ≈ window_sec × omni_fps。
-    # gate/identity 始终只吃 step_sec 的新窗口，不回看。
-    window_sec: int = Field(
-        default=4, ge=1, le=60, description="窗口大小（秒，送 omni 的观察跨度）"
+    # 沿用原来的语义：window_size = 感知窗口 / 触发周期（秒）。
+    # replay_size = 窗口之前的额外回看时长（秒，默认 0 = 不回看）。
+    # omni 观察跨度 = window_size + replay_size；相邻请求重叠 replay_size 秒。
+    # gate/identity 始终只吃 window_size 的新窗口，回看只进 omni。
+    window_size: int = Field(
+        default=4, ge=1, le=60, description="感知窗口/触发周期（秒）"
     )
-    step_sec: int = Field(
-        default=2, ge=1, le=60, description="步长（秒，触发间隔，必须 <= 窗口大小）"
+    replay_size: int = Field(
+        default=0, ge=0, le=60, description="回看时长（秒，窗口之前的额外画面；0=关闭）"
     )
     max_windows: int = Field(default=3, description="最大待处理窗口数")
     settle_ms: int = Field(default=500, description="等待慢轨道的宽限期（毫秒）")
     full_action: str = Field(
         default="clear", description="窗口满载处理策略（drop/clear/keep）"
     )
-
-    @model_validator(mode="after")
-    def _step_le_window(self) -> "PerceptionCollectSettings":
-        if self.step_sec > self.window_sec:
-            raise ValueError("step_sec must be <= window_sec")
-        return self
 
 
 PerceptionScheduleMode = Literal["batch", "per_camera"]

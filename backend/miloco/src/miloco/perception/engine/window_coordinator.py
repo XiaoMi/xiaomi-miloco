@@ -7,9 +7,9 @@
 - **prepare**（gate/identity/媒体编码/context/audio tail）持 per-camera 锁，按相机串行；
   tracker/IdentityEngine/gate 基准帧/frame_index 等跨窗状态因此不会互相踩踏。
 - **send**（omni HTTP）在 prepare 结束后释放锁，各窗口的请求互不阻塞。
-- **finalize**（结果合并、_pending_speech/_last_captions/sugg_table 写入）只要求拿回锁
-  （互斥、不要求窗口顺序）；**omni 谁先返回谁先合并/投递**。规则状态机、事件链等
-  跨窗语义因此按完成顺序推进，而不是窗口时间顺序——这是产品选择。
+- **finalize**（结果合并、_pending_speech/_last_captions/sugg_table 写入）拿回锁后
+  还必须**按窗口顺序**推进：N+1 的 omni 先返回也等 N 合并完再合并/投递，保证规则
+  状态机、suggestion 事件链、task 投递都与窗口时间顺序一致。
 
 本模块只做「prepare/finalize 互斥 + send 放行」，不碰引擎业务状态。所有
 ``asyncio.Condition`` 都懒创建在当前 event loop 上（生产是 InferenceWorker 的持久
@@ -24,10 +24,12 @@ from contextlib import asynccontextmanager
 
 
 class _CameraState:
-    __slots__ = ("cond", "active", "exclusive")
+    __slots__ = ("cond", "next_prepare", "next_finalize", "active", "exclusive")
 
     def __init__(self) -> None:
         self.cond = asyncio.Condition()
+        self.next_prepare = 0
+        self.next_finalize = 0
         self.active = 0
         self.exclusive = False
 
@@ -37,6 +39,7 @@ class WindowSession:
 
     def __init__(self, state: _CameraState) -> None:
         self._state = state
+        self.seq = -1
         self._entered = False
         self._released = False
         self._finalize_held = False
@@ -51,6 +54,8 @@ class WindowSession:
         except BaseException:
             st.cond.release()
             raise
+        self.seq = st.next_prepare
+        st.next_prepare += 1
         st.active += 1
         self._entered = True
 
@@ -61,12 +66,13 @@ class WindowSession:
             self._state.cond.release()
 
     async def reacquire_for_finalize(self) -> None:
-        """Reacquire the mutex for result merge — no window-order wait."""
+        """Reacquire the mutex and wait for this window's ordered finalize turn."""
         st = self._state
         await st.cond.acquire()
         # wait_for 在取消时也会先重新拿回锁再抛，所以 acquire 成功后就把
         # 「finalize 锁在手」记下，finish 才不会误走「借锁」分支自锁。
         self._finalize_held = True
+        await st.cond.wait_for(lambda: st.next_finalize == self.seq)
 
     async def finish(self) -> None:
         """Decrement active and release the mutex (idempotent)."""
@@ -81,12 +87,14 @@ class WindowSession:
             # 否则 on-demand 的 exclusive 会永远等在这个 active 上。
             await st.cond.acquire()
             try:
+                st.next_finalize += 1
                 st.active -= 1
                 st.cond.notify_all()
             finally:
                 st.cond.release()
             return
         # 正常路径：prep 锁未释放，或 finalize 段已重新获取。
+        st.next_finalize += 1
         st.active -= 1
         st.cond.notify_all()
         st.cond.release()

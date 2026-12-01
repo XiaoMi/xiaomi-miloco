@@ -486,16 +486,16 @@ class PerceptionEngineProxy:
         )
 
         # period_sec 必须与采集窗口一致（frame_index stride = fps × period_sec）。
-        # 未在 engine.input 显式配置时跟随 collect.step_sec，避免 UI 改窗口后两侧漂移。
+        # 未在 engine.input 显式配置时跟随 collect.window_size，避免 UI 改窗口后两侧漂移。
         input_kwargs = dict(engine_cfg.get("input", {}))
         # period_sec 必须严格跟随采集窗口（frame_index stride = fps × period_sec），
         # 不能让 engine.input 里的旧值在 UI 改窗口后滞留。
         input_kwargs["period_sec"] = int(
-            get_settings().perception.collect.step_sec
+            get_settings().perception.collect.window_size
         )
         # 回看的唯一真值在 collect 段；engine.input 同键只作历史兼容，不覆盖它。
         input_kwargs["omni_lookback_sec"] = (
-            get_settings().perception.collect.window_sec
+            get_settings().perception.collect.window_size + get_settings().perception.collect.replay_size
         )
         config = PerceptionConfig(
             input=InputConfig(**input_kwargs),

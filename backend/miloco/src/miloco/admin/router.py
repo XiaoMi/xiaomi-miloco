@@ -1603,9 +1603,9 @@ async def omni_health_stream():
 
 
 class PerceptionConfigBody(BaseModel):
-    # 窗口大小（送 omni 的观察跨度）与步长（触发间隔）；步长必须 <= 窗口。
-    window_sec: int | None = Field(default=None, ge=1, le=60)
-    step_sec: int | None = Field(default=None, ge=1, le=60)
+    # 感知窗口/触发周期（沿用原语义）与窗口之前的回看时长（0=关闭）。
+    window_size: int | None = Field(default=None, ge=1, le=60)
+    replay_size: int | None = Field(default=None, ge=0, le=60)
     video_short_edge: int | None = Field(default=None, ge=64, le=2160)
     omni_fps: int | None = Field(default=None, ge=1, le=30)
     omni_visual_input_mode: Literal["video", "image"] | None = None
@@ -1658,15 +1658,15 @@ def _perception_config_payload() -> dict:
         )
         ce = CropEnhanceConfig()
     service = getattr(manager, "perception_service", None)
-    step_sec_effective = service.step_sec_effective if service is not None else None
+    window_size_effective = service.window_size_effective if service is not None else None
     return {
         "video_short_edge": inp.get("video_short_edge", 512),
         "omni_fps": inp.get("omni_fps", 1),
         "omni_fps_effective": service.omni_fps_effective if service is not None else None,
         "omni_visual_input_mode": inp.get("omni_visual_input_mode", "video"),
-        "window_sec": s.perception.collect.window_sec,
-        "step_sec": s.perception.collect.step_sec,
-        "step_sec_effective": step_sec_effective,
+        "window_size": s.perception.collect.window_size,
+        "window_size_effective": window_size_effective,
+        "replay_size": s.perception.collect.replay_size,
         "schedule_mode": s.perception.schedule.mode,
         "schedule_available": service is not None and service.schedule_available,
         "schedule_effective": (
@@ -1712,12 +1712,6 @@ async def _save_perception_config(body: PerceptionConfigBody, current_user: str)
     if body.schedule_mode == "per_camera" and not payload["schedule_available"]:
         raise HTTPException(status_code=409, detail="schedule_not_available")
 
-    window_sec = (
-        body.window_sec if body.window_sec is not None else payload["window_sec"]
-    )
-    step_sec = body.step_sec if body.step_sec is not None else payload["step_sec"]
-    if step_sec > window_sec:
-        raise HTTPException(status_code=422, detail="step_sec_must_le_window_sec")
 
     update: dict = {}
     if body.video_short_edge is not None:
@@ -1728,10 +1722,10 @@ async def _save_perception_config(body: PerceptionConfigBody, current_user: str)
         update.setdefault("perception", {}).setdefault("engine", {}).setdefault("input", {})[
             "omni_visual_input_mode"
         ] = body.omni_visual_input_mode
-    if body.window_sec is not None:
-        update.setdefault("perception", {}).setdefault("collect", {})["window_sec"] = body.window_sec
-    if body.step_sec is not None:
-        update.setdefault("perception", {}).setdefault("collect", {})["step_sec"] = body.step_sec
+    if body.window_size is not None:
+        update.setdefault("perception", {}).setdefault("collect", {})["window_size"] = body.window_size
+    if body.replay_size is not None:
+        update.setdefault("perception", {}).setdefault("collect", {})["replay_size"] = body.replay_size
     schedule_changed = body.schedule_mode is not None and body.schedule_mode != payload["schedule_mode"]
     mode_needs_apply = schedule_changed or (
         body.schedule_mode is not None and body.schedule_mode != payload["schedule_effective"]
@@ -1754,15 +1748,21 @@ async def _save_perception_config(body: PerceptionConfigBody, current_user: str)
             body.omni_fps != payload["omni_fps"]
             or (effective_omni_fps is not None and body.omni_fps != effective_omni_fps)
         )
-        effective_step_sec = payload["step_sec_effective"]
+        effective_window_size = payload["window_size_effective"]
         window_needs_apply = (
-            (body.window_sec is not None and body.window_sec != payload["window_sec"])
-            or (
-                body.step_sec is not None
+            (
+                body.window_size is not None
                 and (
-                    body.step_sec != payload["step_sec"]
-                    or (effective_step_sec is not None and body.step_sec != effective_step_sec)
+                    body.window_size != payload["window_size"]
+                    or (
+                        effective_window_size is not None
+                        and body.window_size != effective_window_size
+                    )
                 )
+            )
+            or (
+                body.replay_size is not None
+                and body.replay_size != payload["replay_size"]
             )
         )
         target_mode = body.schedule_mode or payload["schedule_mode"]

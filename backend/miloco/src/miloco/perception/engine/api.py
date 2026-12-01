@@ -926,7 +926,7 @@ class PerceptionEngine(BasePerceptionEngine):
         IdentityEngine 的帧数派生量。fps 必须从 base 重算（见 __init__ self._base_fps）。
 
         「不丢 track」仅对 omni_fps-only 变更成立：本路径不停 runner、不重建实例，故活
-        跃 track 状态原样保留；若同时改 step_sec/window_sec，runner 会走
+        跃 track 状态原样保留；若同时改 window_size/replay_size，runner 会走
         stop→start，track 会随重启丢失（那是 window 变更的固有代价，非本路径）。
         """
         from dataclasses import replace
@@ -1239,6 +1239,17 @@ class PerceptionEngine(BasePerceptionEngine):
             self._camera_frame_indices[source_did] = frame_index + (
                 self._config.input.fps * self._config.input.period_sec
             )
+
+        # 同相机多窗在飞时关闭 omni 流式 early-send：它会在 HTTP 期间直接改
+        # _sugg_table / 规则状态，绕过按窗序收尾。所有结果统一在 ordered finalize
+        # 里按窗口顺序发出。
+        if scheduled_camera:
+            from miloco.config import get_settings
+
+            if get_settings().perception.schedule.max_windows_per_camera > 1:
+                on_early_speeches = None
+                on_early_matched_rules = None
+                on_early_suggestions = None
 
         try:
             result = await run_batch_pipeline(

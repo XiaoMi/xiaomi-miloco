@@ -13,7 +13,7 @@ import logging
 import re
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
@@ -224,6 +224,9 @@ class PipelineProcessor:
         self._schedule_cutover_ms: int | None = None
         self._last_latency: PerceptionLatency | None = None
         self._last_batch: PerceptionBatch | None = None
+        # 按相机调度的后处理顺序链：did -> 本窗完成事件。N+1 在写日志/更新规则前
+        # 等 N 的 event，保证 omni 请求重叠时规则状态机/task 投递仍按窗序推进。
+        self._finalize_events: dict[str, asyncio.Event] = {}
         # SSE 订阅者队列 + 队列归属的 loop;由 events_router / metric stream 等通过
         # subscribe_sse() 注册。存 loop 是因为 omni 熔断器 record_failure / _emit 可能
         # 在 inference worker 线程的临时 loop 里跑(client._realtime_perceive 用
@@ -412,6 +415,7 @@ class PipelineProcessor:
         self.retire_results()
         cutover_ms = self._schedule_cutover_ms = time.monotonic_ns() // 1_000_000
         self._perception_engine_proxy.set_camera_scheduling(adapter is not None)
+        self._finalize_events.clear()
         if adapter is None:
             return None
 
@@ -422,7 +426,7 @@ class PipelineProcessor:
         timeout_s = max(
             15.0,
             float(omni_timeout_s) * settings.schedule.max_windows_per_camera
-            + settings.collect.step_sec,
+            + settings.collect.window_size,
         )
 
         async def infer(
@@ -436,12 +440,26 @@ class PipelineProcessor:
             def may_publish() -> bool:
                 return current_run() and can_publish()
 
-            # 不做窗口顺序等待：引擎返回（omni 完成）即写日志/更新规则/投递 task。
-            async with get_monitor().track_async(NodeName.PROCESSOR, "realtime") as handle:
-                await self._process_realtime_inner(
-                    handle, can_publish=may_publish, camera_window=window, window_rules=rules,
-                    camera_exit_wait=camera_exit_wait,
-                )
+            # 后处理顺序链：event 在 infer 启动顺序（= 窗口 seq 顺序）里创建，
+            # 引擎结果即使乱序返回，写日志/规则更新/task 投递仍等前序窗完成。
+            did = window.meta.did
+            prev = self._finalize_events.get(did)
+            if prev is None:
+                prev = asyncio.Event()
+                prev.set()
+            done = asyncio.Event()
+            self._finalize_events[did] = done
+
+            try:
+                async with get_monitor().track_async(NodeName.PROCESSOR, "realtime") as handle:
+                    await self._process_realtime_inner(
+                        handle, can_publish=may_publish, camera_window=window, window_rules=rules,
+                        camera_exit_wait=camera_exit_wait,
+                        await_prev=prev.wait, mark_done=done.set,
+                    )
+            finally:
+                # 取消/异常也不能让后一窗永远等在这个 event 上。
+                done.set()
 
         return PerCameraScheduler(
             adapter, self._inference_admission, infer, wake,
@@ -578,6 +596,30 @@ class PipelineProcessor:
         camera_window: DeviceData | None = None,
         window_rules: RealtimeRules | None = None,
         camera_exit_wait: CameraExitWaitFactory | None = None,
+        await_prev: Callable[[], Awaitable[None]] | None = None,
+        mark_done: Callable[[], None] | None = None,
+    ) -> RealtimePerceptionResult | None | bool:
+        """按相机调度时按窗序收尾的包装：``mark_done`` 无论成功/跳过/异常都触发，
+        否则后一窗会永远等在前一窗的 event 上。"""
+        try:
+            return await self._process_realtime_inner_impl(
+                _proc_h,
+                can_publish=can_publish,
+                camera_window=camera_window,
+                window_rules=window_rules,
+                camera_exit_wait=camera_exit_wait,
+                await_prev=await_prev,
+            )
+        finally:
+            if mark_done is not None:
+                mark_done()
+
+    async def _process_realtime_inner_impl(
+        self, _proc_h=None, *, can_publish: Callable[[], bool] | None = None,
+        camera_window: DeviceData | None = None,
+        window_rules: RealtimeRules | None = None,
+        camera_exit_wait: CameraExitWaitFactory | None = None,
+        await_prev: Callable[[], Awaitable[None]] | None = None,
     ) -> RealtimePerceptionResult | None | bool:
         if can_publish is not None and not can_publish():
             return None
@@ -684,6 +726,10 @@ class PipelineProcessor:
                         e,
                     )
                 return False  # data consumed but failed — caller should continue
+
+            # 引擎侧已按窗序收尾；这里再按 seq 等前序窗的日志/规则/task 后处理完成。
+            if await_prev is not None:
+                await await_prev()
 
             if not artifacts.can_publish():
                 return None

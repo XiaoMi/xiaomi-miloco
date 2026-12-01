@@ -19,15 +19,15 @@ import { toast } from "./Toast";
 const DEFAULT_MIN_URGENCY: MinSuggestionUrgency = "low";
 
 // 与 backend 默认值对齐：video_short_edge / omni_fps 见 settings.yaml 的
-// perception.engine.input，window_sec/step_sec 见 perception.collect，smart_crop_enabled 见
+// perception.engine.input，window_size/replay_size 见 perception.collect，smart_crop_enabled 见
 // perception.engine.crop_enhance.user_enabled。min_suggestion_urgency 例外——它的默认值
 // 不在 yaml 里，只在 settings.py::PerceptionSettings 的 pydantic Field（照 yaml 找会找不到）。
 const DEFAULTS: PerceptionConfig = {
   video_short_edge: 512,
   omni_fps: 1,
   omni_visual_input_mode: "video",
-  window_sec: 4,
-  step_sec: 2,
+  window_size: 4,
+  replay_size: 0,
   smart_crop_enabled: true,
   min_suggestion_urgency: DEFAULT_MIN_URGENCY,
 };
@@ -53,8 +53,8 @@ export function SettingsDrawer({ open, onClose }: Props) {
   const [visualInputMode, setVisualInputMode] = useState<OmniVisualInputMode>(
     DEFAULTS.omni_visual_input_mode,
   );
-  const [windowSec, setWindowSec] = useState(DEFAULTS.window_sec);
-  const [stepSec, setStepSec] = useState(DEFAULTS.step_sec);
+  const [windowSize, setWindowSize] = useState(DEFAULTS.window_size);
+  const [replaySize, setReplaySize] = useState(DEFAULTS.replay_size);
   const [perceptionScheduleMode, setPerceptionScheduleMode] =
     useState<PerceptionScheduleMode>("per_camera");
   // Smart Crop 用户开关。与分辨率档正交（各自独立 dirty / 各自独立生效），
@@ -89,8 +89,8 @@ export function SettingsDrawer({ open, onClose }: Props) {
         setVideoShortEdge(c.video_short_edge);
         setOmniFps(c.omni_fps);
         setVisualInputMode(c.omni_visual_input_mode ?? "video");
-        setWindowSec(c.window_sec);
-        setStepSec(c.step_sec);
+        setWindowSize(c.window_size);
+        setReplaySize(c.replay_size);
         setPerceptionScheduleMode(c.schedule_mode ?? "per_camera");
         setSmartCrop(c.smart_crop_enabled === true);
         // 老 backend 若不返 min_suggestion_urgency 时回退到"不过滤"默认,与 backend 的
@@ -136,9 +136,9 @@ export function SettingsDrawer({ open, onClose }: Props) {
   const perceptionScheduleAvailable = config?.schedule_available === true;
   const windowStepDirty =
     config != null &&
-    (windowSec !== config.window_sec ||
-      stepSec !== config.step_sec ||
-      (config.step_sec_effective != null && stepSec !== config.step_sec_effective));
+    (windowSize !== config.window_size ||
+      (config.window_size_effective != null && windowSize !== config.window_size_effective) ||
+      replaySize !== config.replay_size);
   const perceptionScheduleDirty =
     perceptionScheduleAvailable &&
     (perceptionScheduleMode !== (config?.schedule_mode ?? "per_camera") ||
@@ -182,24 +182,24 @@ export function SettingsDrawer({ open, onClose }: Props) {
           video_short_edge: videoShortEdge,
           omni_fps: omniFps,
           omni_visual_input_mode: visualInputMode,
-          window_sec: windowSec,
-          step_sec: stepSec,
+          window_size: windowSize,
+          replay_size: replaySize,
           ...(perceptionScheduleDirty ? { schedule_mode: perceptionScheduleMode } : {}),
           // 只在发版级开关放开时才提交,不可用时不往后端写一个用户按不动的值
           ...(smartCropAvailable ? { smart_crop_enabled: smartCrop } : {}),
           min_suggestion_urgency: minUrgency,
         });
         setConfig(updated);
-        setWindowSec(updated.window_sec);
-        setStepSec(updated.step_sec);
+        setWindowSize(updated.window_size);
+        setReplaySize(updated.replay_size);
         setPerceptionScheduleMode(updated.schedule_mode ?? "per_camera");
         setSmartCrop(updated.smart_crop_enabled === true);
         if (updated.restart_ok === false) {
           const fpsPending =
             updated.omni_fps_effective != null && updated.omni_fps_effective !== updated.omni_fps;
           const windowPending =
-            updated.step_sec_effective != null &&
-            updated.step_sec_effective !== updated.step_sec;
+            updated.window_size_effective != null &&
+            updated.window_size_effective !== updated.window_size;
           const modePending = updated.schedule_effective !== updated.schedule_mode;
           perceptionPending = fpsPending || windowPending || modePending;
           const message = modePending ? "settings.perceptionSchedule.pending" :
@@ -241,8 +241,8 @@ export function SettingsDrawer({ open, onClose }: Props) {
     setVideoShortEdge(DEFAULTS.video_short_edge);
     setOmniFps(DEFAULTS.omni_fps);
     setVisualInputMode(DEFAULTS.omni_visual_input_mode);
-    setWindowSec(DEFAULTS.window_sec);
-    setStepSec(DEFAULTS.step_sec);
+    setWindowSize(DEFAULTS.window_size);
+    setReplaySize(DEFAULTS.replay_size);
     if (perceptionScheduleAvailable) setPerceptionScheduleMode("per_camera");
     // 同 scheduler：不可用（发版级开关未放开，置灰）时不动视觉，否则会拨出一个恒不 dirty 的值
     if (smartCropAvailable) setSmartCrop(DEFAULTS.smart_crop_enabled === true);
@@ -425,14 +425,14 @@ export function SettingsDrawer({ open, onClose }: Props) {
                 </p>
               </div>
 
-              {/* 窗口大小（送 omni 的观察跨度） */}
+              {/* 窗口大小（感知窗口/触发周期，沿用原语义） */}
               <div className="space-y-2.5">
                 <div className="flex items-center justify-between">
                   <label className="text-body font-medium text-text-primary">
-                    {t("settings.windowSec")}
+                    {t("settings.windowSize")}
                   </label>
                   <span className="text-body text-text-primary font-semibold">
-                    {windowSec} {t("settings.windowSizeUnit")}
+                    {windowSize} {t("settings.windowSizeUnit")}
                   </span>
                 </div>
                 <input
@@ -440,15 +440,11 @@ export function SettingsDrawer({ open, onClose }: Props) {
                   min={2}
                   max={10}
                   step={1}
-                  value={windowSec}
-                  onChange={(e) => {
-                    const v = Number(e.target.value);
-                    setWindowSec(v);
-                    setStepSec((s) => Math.min(s, v));
-                  }}
+                  value={windowSize}
+                  onChange={(e) => setWindowSize(Number(e.target.value))}
                   className="settings-slider w-full"
                   style={{
-                    background: `linear-gradient(to right, var(--color-brand-primary, #ff6900) ${((windowSec - 2) / 8) * 100}%, var(--color-border, #e5e5e5) ${((windowSec - 2) / 8) * 100}%)`,
+                    background: `linear-gradient(to right, var(--color-brand-primary, #ff6900) ${((windowSize - 2) / 8) * 100}%, var(--color-border, #e5e5e5) ${((windowSize - 2) / 8) * 100}%)`,
                   }}
                 />
                 <div className="flex justify-between text-caption text-text-tertiary">
@@ -457,38 +453,34 @@ export function SettingsDrawer({ open, onClose }: Props) {
                 </div>
               </div>
 
-              {/* 步长（触发间隔，必须 <= 窗口大小） */}
+              {/* 回看时长（窗口之前的额外画面，默认 0 = 关闭） */}
               <div className="space-y-2.5">
                 <div className="flex items-center justify-between">
                   <label className="text-body font-medium text-text-primary">
-                    {t("settings.stepSec")}
+                    {t("settings.replaySize")}
                   </label>
                   <span className="text-body text-text-primary font-semibold">
-                    {stepSec} {t("settings.windowSizeUnit")}
+                    {replaySize} {t("settings.windowSizeUnit")}
                   </span>
                 </div>
                 <input
                   type="range"
-                  min={1}
-                  max={windowSec}
+                  min={0}
+                  max={10}
                   step={1}
-                  value={stepSec}
-                  onChange={(e) => setStepSec(Number(e.target.value))}
+                  value={replaySize}
+                  onChange={(e) => setReplaySize(Number(e.target.value))}
                   className="settings-slider w-full"
                   style={{
-                    background: `linear-gradient(to right, var(--color-brand-primary, #ff6900) ${
-                      windowSec > 1 ? ((stepSec - 1) / (windowSec - 1)) * 100 : 100
-                    }%, var(--color-border, #e5e5e5) ${
-                      windowSec > 1 ? ((stepSec - 1) / (windowSec - 1)) * 100 : 100
-                    }%)`,
+                    background: `linear-gradient(to right, var(--color-brand-primary, #ff6900) ${(replaySize / 10) * 100}%, var(--color-border, #e5e5e5) ${(replaySize / 10) * 100}%)`,
                   }}
                 />
                 <div className="flex justify-between text-caption text-text-tertiary">
-                  <span>1 {t("settings.windowSizeUnit")}</span>
-                  <span>{windowSec} {t("settings.windowSizeUnit")}</span>
+                  <span>0 {t("settings.windowSizeUnit")}</span>
+                  <span>10 {t("settings.windowSizeUnit")}</span>
                 </div>
                 <p className="text-caption text-text-tertiary">
-                  {t("settings.windowStepHint")}
+                  {t("settings.windowReplayHint")}
                 </p>
               </div>
 

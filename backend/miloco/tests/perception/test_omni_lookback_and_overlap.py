@@ -46,18 +46,18 @@ def _video_stream(start_ms: float, step_ms: float, markers: list[int]) -> VideoS
     )
 
 
-def test_window_step_defaults() -> None:
+def test_window_replay_defaults() -> None:
     collect = PerceptionCollectSettings()
-    assert (collect.window_sec, collect.step_sec) == (4, 2)
+    assert (collect.window_size, collect.replay_size) == (4, 0)
     schedule = PerceptionScheduleSettings()
     assert schedule.mode == "per_camera"
     assert schedule.max_windows_per_camera == 2
-    assert InputConfig().period_sec == 2
+    assert InputConfig().period_sec == 4
     assert InputConfig().omni_lookback_sec == 4
 
-    # 步长不能超过窗口。
-    with pytest.raises(ValueError, match="step_sec"):
-        PerceptionCollectSettings(window_sec=2, step_sec=4)
+    # 回看可为 0（关闭）；负数被 pydantic 拒绝。
+    with pytest.raises(ValueError):
+        PerceptionCollectSettings(replay_size=-1)
 
 
 def test_drain_ready_one_returns_oldest_and_peek_range_is_half_open() -> None:
@@ -208,7 +208,7 @@ async def test_scheduler_allows_two_inflight_windows_per_camera() -> None:
 
 
 @pytest.mark.asyncio
-async def test_window_coordinator_overlaps_send_and_delivers_on_completion() -> None:
+async def test_window_coordinator_overlaps_send_but_orders_finalize() -> None:
     from miloco.perception.engine.window_coordinator import WindowCoordinator
 
     coord = WindowCoordinator()
@@ -231,13 +231,13 @@ async def test_window_coordinator_overlaps_send_and_delivers_on_completion() -> 
     # 两窗都已在 send 阶段（HTTP 重叠）。
     assert coord._states["cam"].active == 2
 
-    # 后一窗先返回：不等前一窗，立即 merge/投递。
+    # 后一窗先返回：请求可重叠，但 finalize 必须等前一窗（结果按窗序投递）。
     b1.set()
     for _ in range(10):
         if finalize_order:
             break
         await asyncio.sleep(0)
-    assert finalize_order == ["later"]
+    assert finalize_order == []
     b0.set()
     await asyncio.gather(t0, t1)
-    assert finalize_order == ["later", "earlier"]
+    assert finalize_order == ["earlier", "later"]

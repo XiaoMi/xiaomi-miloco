@@ -46,7 +46,7 @@ class PerceptionRunner:
         self._pipeline = pipeline
         self._log_repo = log_repo
 
-        self._collect_interval = get_settings().perception.collect.step_sec
+        self._collect_interval = get_settings().perception.collect.window_size
         self._is_running = False
         self._perception_task: asyncio.Task | None = None
         self._sync_devices_task: asyncio.Task | None = None
@@ -64,7 +64,7 @@ class PerceptionRunner:
         return self._is_running
 
     @property
-    def step_sec_effective(self) -> int | None:
+    def window_size_effective(self) -> int | None:
         return self._collect_interval if self._is_running else None
 
     @property
@@ -97,10 +97,15 @@ class PerceptionRunner:
     ) -> None:
         async with self._pipeline.drain_inference():
             save()
-            if restart_window and self._is_running:
-                self._retire_results()
-                await self._finish_stop()
-                await self._finish_start(rebuild_engine=True)
+            if restart_window:
+                if self._is_running:
+                    self._retire_results()
+                    await self._finish_stop()
+                    await self._finish_start(rebuild_engine=True)
+                else:
+                    # 引擎停着时也要把新的窗口/回看重建进引擎实例，否则下次 start
+                    # 复用旧实例（try_reinit 对 ready 是 no-op）。
+                    self._pipeline.rebuild_engine()
             if omni_fps is not None:
                 await self._pipeline.apply_omni_fps(omni_fps)
             if mode != self._schedule_mode or (mode == "per_camera" and restart_window):
@@ -144,8 +149,8 @@ class PerceptionRunner:
         self._is_running = True
 
         # 重启时重读窗口时长（config 可能在停止期间被改）——__init__ 只读一次，
-        # 不重读会导致「应用设置」改了 step_sec/window_sec 后引擎仍按旧值跑。
-        self._collect_interval = get_settings().perception.collect.step_sec
+        # 不重读会导致「应用设置」改了 window_size/replay_size 后引擎仍按旧值跑。
+        self._collect_interval = get_settings().perception.collect.window_size
 
         # worker 的每次启动使用独立线程和事件循环，旧线程尚在退出也不阻塞新一代。
         if not self._inference_worker.is_running:

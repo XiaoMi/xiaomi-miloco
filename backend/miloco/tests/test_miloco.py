@@ -35,9 +35,8 @@ def test_perf_config_structure():
 
 def test_perception_config_defaults():
     collect = get_settings().perception.collect
-    assert collect.window_sec > 0
-    assert collect.step_sec > 0
-    assert collect.step_sec <= collect.window_sec
+    assert collect.window_size > 0
+    assert collect.replay_size >= 0
     assert collect.max_windows > 0
     assert collect.full_action in ("drop", "clear", "keep")
 

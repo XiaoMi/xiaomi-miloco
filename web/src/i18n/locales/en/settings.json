@@ -12,9 +12,9 @@
     "visualInputModeHint": "Both modes use the same visual frames; image mode sends the sequence as individual images.",
     "omniFps": "Frame Rate",
     "omniFpsHint": "Higher frame rate uses more resources",
-    "windowSec": "Window Size",
-    "stepSec": "Step",
-    "windowStepHint": "Window is the visual span sent to omni; step is the trigger interval (must be ≤ window). Consecutive requests overlap by (window − step) seconds.",
+    "windowSize": "Window Size",
+    "replaySize": "Replay",
+    "windowReplayHint": "Window is the perception/trigger period; replay is the extra footage before the window (0 = off). Omni span = window + replay; consecutive requests overlap by the replay length.",
     "perceptionSchedule": {
       "label": "Perception Scheduling",
       "batch": "Batch",

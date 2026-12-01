@@ -12,9 +12,9 @@
     "visualInputModeHint": "两种模式使用相同的画面帧；图片模式将连续帧逐张发送给模型。",
     "omniFps": "帧率",
     "omniFpsHint": "帧率越高，资源占用越多",
-    "windowSec": "窗口大小",
-    "stepSec": "步长",
-    "windowStepHint": "窗口 = 单次送 omni 的画面跨度；步长 = 触发间隔（必须 ≤ 窗口）。相邻请求重叠（窗口 − 步长）秒。",
+    "windowSize": "窗口大小",
+    "replaySize": "回看时长",
+    "windowReplayHint": "窗口 = 感知/触发周期；回看 = 窗口之前的额外画面（默认 0 关闭）。omni 观察跨度 = 窗口 + 回看，相邻请求重叠回看时长。",
     "perceptionSchedule": {
       "label": "感知调度",
       "batch": "批量处理",
