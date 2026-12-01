@@ -100,7 +100,7 @@ class PerceptionRunner:
             if restart_window and self._is_running:
                 self._retire_results()
                 await self._finish_stop()
-                await self._finish_start()
+                await self._finish_start(rebuild_engine=True)
             if omni_fps is not None:
                 await self._pipeline.apply_omni_fps(omni_fps)
             if mode != self._schedule_mode or (mode == "per_camera" and restart_window):
@@ -139,7 +139,7 @@ class PerceptionRunner:
         async with self._pipeline.drain_inference():
             await self._finish_start()
 
-    async def _finish_start(self) -> None:
+    async def _finish_start(self, *, rebuild_engine: bool = False) -> None:
         self._pipeline.clear_flow_snapshots()
         self._is_running = True
 
@@ -154,7 +154,12 @@ class PerceptionRunner:
         # 显式启动/重启(含「重启感知」按钮):全可恢复态重建一次,含 engine_init_failed
         # ——引擎构造失败(如临时磁盘满)补救后靠这条恢复,不在 tick 每秒重试重型构造。
         # 必须在 set_inference_worker 之前,确保引擎已存在再挂 worker。
-        self._pipeline.try_reinit_engine(include_failed=True)
+        # 窗口/回看变更(应用设置)要强制重建：close() 不清实例、try_reinit 会 no-op，
+        # 旧引擎的 period_sec/omni_lookback_sec 不会跟着新 settings 变。
+        if rebuild_engine:
+            self._pipeline.rebuild_engine()
+        else:
+            self._pipeline.try_reinit_engine(include_failed=True)
 
         # Attach inference worker to engine proxy so perceive calls
         # run in the dedicated thread, not on the main event loop.
@@ -257,7 +262,7 @@ class PerceptionRunner:
         if not active_device_ids:
             return
 
-        # 每个 tick 自愈一次:出厂态配好 key / 补完模型后,下个推理周期(默认 4s)自动转
+        # 每个 tick 自愈一次:出厂态配好 key / 补完模型后,下个推理周期(默认 2s)自动转
         # ready,与 omni_client.resolve_live_omni_config 注释承诺的"下个推理周期热生效"
         # 对齐。只放行廉价"等外部条件"态(缺 key/模型),engine_init_failed 不在此重试
         # (见 try_reinit);配合 STARTING 后移,未满足前置条件时零开销、零 event_log 噪声。

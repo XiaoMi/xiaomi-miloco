@@ -78,15 +78,23 @@ rule:
 
 # 感知管线配置
 perception:
+  # 快速模式开关：开启时强制 collect.window_size=2、omni_lookback_sec=4、
+  # schedule.mode=per_camera、max_windows_per_camera=2（2s 一窗、omni 带最近
+  # 4s/4 帧、同相机窗口并发且完成即投递）；关闭回到下面的 4s/batch 旧行为。
+  fast_mode: false
   log_ttl: 30                  # 感知日志保留天数
   tier_u_dump_enable: false    # POST /api/identity/pool/dump 调试端点开关（生产保持 false，本地调试可设 true）
   collect:
     window_size: 4           # 时间窗口大小（秒）
+    # 送 omni 的视频回看秒数：0 = 关闭（旧行为）；快速模式下由 preset 置 4。
+    omni_lookback_sec: 0
     max_windows: 3           # 最大待处理窗口数
     settle_ms: 500           # 等待慢轨道的宽限期（毫秒）
     full_action: "clear"     # 窗口满载处理策略：drop | clear | keep
   schedule:
+    # 快速模式开启时由 preset 改为 per_camera + max_windows_per_camera=2。
     mode: batch
+    max_windows_per_camera: 1
   engine:
     input:
       # 帧率旋钮集中在此一处(对应 InputConfig):

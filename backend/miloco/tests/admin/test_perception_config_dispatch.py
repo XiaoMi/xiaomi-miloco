@@ -26,6 +26,9 @@ def client(tmp_path, monkeypatch):
                 "perception": {
                     "engine": {"input": {"omni_fps": 1, "video_short_edge": 512}},
                     "collect": {"window_size": 8},
+                    # 默认已切 per_camera；本文件钉的是 batch 下的调度应用逻辑，
+                    # 显式写 batch 避免被全局默认值带走。
+                    "schedule": {"mode": "batch"},
                 }
             }
         ),
@@ -96,6 +99,37 @@ def test_apply_uses_only_requested_runtime_changes(client, settings, restart_win
     svc.apply_schedule_config.assert_awaited_once_with(
         "batch", ANY, restart_window=restart_window, omni_fps=omni_fps,
     )
+
+
+def test_fast_mode_preset_restarts_window_and_schedule(client):
+    c, svc = client
+    svc.schedule_available = True
+
+    resp = c.put("/api/admin/perception-config", json={"fast_mode": True})
+    assert resp.status_code == 200
+    data = resp.json()["data"]
+    assert data["fast_mode"] is True
+    assert data["window_size"] == 2
+    assert data["schedule_mode"] == "per_camera"
+    call = svc.apply_schedule_config.await_args_list[-1]
+    assert call.args[0] == "per_camera"
+    assert call.kwargs["restart_window"] is True
+    assert call.kwargs["omni_fps"] is None
+
+    resp = c.put("/api/admin/perception-config", json={"fast_mode": False})
+    assert resp.status_code == 200
+    data = resp.json()["data"]
+    assert data["fast_mode"] is False
+    assert data["window_size"] == 4
+    assert data["schedule_mode"] == "batch"
+
+
+def test_fast_mode_requires_camera_scheduling(client):
+    c, svc = client
+    svc.schedule_available = False
+    resp = c.put("/api/admin/perception-config", json={"fast_mode": True})
+    assert resp.status_code == 409
+    assert resp.json()["detail"] == "schedule_not_available"
 
 
 def test_video_short_edge_only_neither_path(client):

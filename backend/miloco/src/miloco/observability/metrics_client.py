@@ -32,7 +32,7 @@ _SENTINEL = object()
 
 # 周期性 commit 间隔。把每条独立 commit (autocommit) 换成固定周期的批量事务,
 # fsync 频率从 ~117/s 锁到 ~1/_COMMIT_INTERVAL_SEC。
-# 取值 15s = 4s nominal cycle × 3 + 3s jitter buffer:
+# 取值 15s = 2s nominal cycle × 6 + 3s jitter buffer:
 # 即便 cycle 偶尔拉到 4.5-5s,也能稳定把 3 包合到同一事务。
 # 故障最多丢一个周期内的 observability 数据(无业务影响)。
 _COMMIT_INTERVAL_SEC = 15.0

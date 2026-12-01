@@ -46,6 +46,25 @@ def _make_proxy(status: str, *, engine=None, message: str = "stale") -> Percepti
     return p
 
 
+def test_rebuild_for_restart_forces_new_engine_even_when_ready(monkeypatch):
+    """窗口/回看变更走重启路径：close() 后状态仍是 ready，必须强制重建而不是
+    try_reinit 的 no-op，否则旧引擎继续用旧的 period_sec/omni_lookback_sec。"""
+    old = object()
+    p = _make_proxy("ready", engine=old)
+    calls = []
+    new_engine = object()
+
+    def fake_init():
+        calls.append(1)
+        p.perception_engine = new_engine
+        p._status = "ready"
+
+    monkeypatch.setattr(p, "_init_engine", fake_init)
+    p.rebuild_for_restart()
+    assert calls == [1]
+    assert p.perception_engine is new_engine
+
+
 def _ready() -> ValidationResult:
     return ValidationResult(status=EngineReadiness.READY)
 

@@ -33,7 +33,7 @@ async def test_window_change_restarts_only_running_engine(is_running):
     service, runner = _make_runtime(is_running=is_running)
     events = []
     runner._finish_stop.side_effect = lambda: events.append("stop")
-    runner._finish_start.side_effect = lambda: events.append("start")
+    runner._finish_start.side_effect = lambda **_kwargs: events.append("start")
 
     await service.apply_schedule_config(
         "batch", lambda: events.append("save"), restart_window=True, omni_fps=None,
@@ -59,7 +59,7 @@ async def test_lifecycle_lock_serializes_restart_and_stop():
     service, runner = _make_runtime(is_running=True)
     in_start = asyncio.Event()
 
-    async def check_start():
+    async def check_start(**_kwargs):
         in_start.set()
         await asyncio.sleep(0)
         assert service._lifecycle_lock.locked()

@@ -314,6 +314,12 @@ class PerceptionCollectSettings(BaseModel):
     """感知采集模块窗口参数。"""
 
     window_size: int = Field(default=4, description="时间窗口大小（秒）")
+    # 送 omni 的视频回看秒数：只在快速模式下由 preset 置 4（2s 窗口 → 相邻请求
+    # 重叠 2s）；默认 0 = 关闭回看，沿用旧行为。只影响 omni 视频，gate/identity
+    # 始终只吃 window_size 的新窗口。
+    omni_lookback_sec: int = Field(
+        default=0, description="omni 视频回看秒数（0 关闭；快速模式为 4s）"
+    )
     max_windows: int = Field(default=3, description="最大待处理窗口数")
     settle_ms: int = Field(default=500, description="等待慢轨道的宽限期（毫秒）")
     full_action: str = Field(
@@ -326,12 +332,23 @@ PerceptionScheduleMode = Literal["batch", "per_camera"]
 
 class PerceptionScheduleSettings(BaseModel):
     mode: PerceptionScheduleMode = "batch"
+    # 同时参与调度的相机数上限（每台相机另有 max_windows_per_camera 个在飞窗）。
     max_concurrent_cameras: int = Field(default=4, ge=1, le=16)
+    # 单台相机同时在飞的窗口数上限；N 窗 omni 未返回时最多再发 N 个窗口的请求。
+    max_windows_per_camera: int = Field(default=1, ge=1, le=8)
 
 
 class PerceptionSettings(BaseModel):
     """感知管线相关配置。"""
 
+    fast_mode: bool = Field(
+        default=False,
+        description=(
+            "快速模式：2s 一窗 + omni 最近 4s/4 帧回看 + 同相机窗口并发（omni 完成即投递）。"
+            "开启时强制 collect.window_size=2、omni_lookback_sec=4、schedule.mode=per_camera、"
+            "max_windows_per_camera=2；关闭回到 4s/batch 旧行为。"
+        ),
+    )
     log_ttl: int = Field(default=30, description="感知日志保留天数")
     min_suggestion_urgency: Literal["low", "medium", "high"] = Field(
         default="low",
@@ -392,6 +409,21 @@ class PerceptionSettings(BaseModel):
             "本地开发/调试可开,上线环境保持默认关。"
         ),
     )
+
+    @model_validator(mode="after")
+    def _apply_fast_mode_preset(self) -> "PerceptionSettings":
+        """快速模式是一组预设：开启时覆盖窗口/回看/调度三处细节。
+
+        预设只在 ``fast_mode`` 为 true 时生效；关闭时保留用户显式配置（默认值
+        本身是 4s/batch 的旧行为）。UI 在快速模式下会置灰窗口/调度控件，避免
+        「改了也被预设覆盖」的错觉。
+        """
+        if self.fast_mode:
+            self.collect.window_size = 2
+            self.collect.omni_lookback_sec = 4
+            self.schedule.mode = "per_camera"
+            self.schedule.max_windows_per_camera = 2
+        return self
 
 
 class PerfRetentionSettings(BaseModel):

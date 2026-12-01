@@ -94,6 +94,12 @@ class DeviceSnapshot:
     video: VideoStream | None = None
     audio: AudioStream | None = None
 
+    # 送 omni 的视频回看（最近 N 秒，跨窗口重叠）。只给 omni 编码用；gate/tracker/
+    # identity 仍只消费 ``video``（本窗新帧），避免重叠帧被重复跟踪。
+    omni_video: VideoStream | None = None
+    omni_start_timestamp: float = 0.0
+    omni_end_timestamp: float = 0.0
+
     # --- Convenience properties ---
 
     @property

@@ -840,7 +840,7 @@ async def test_camera_window_failure_reports_traceback_and_releases_slot(caplog)
     next_window = DeviceData(meta=source, window_end_ms=2)
     adapter = MagicMock()
     adapter.ready_connections.return_value = [connection]
-    adapter.take_ready_window.side_effect = [first_window, next_window]
+    adapter.take_ready_windows.side_effect = [[first_window], [next_window]]
     error = RuntimeError("simulated postprocessing failure")
     infer = AsyncMock(side_effect=[error, None])
     wake = asyncio.Event()
@@ -927,6 +927,9 @@ async def test_camera_inference_scheduling(
     )
 
     monkeypatch.setattr(get_settings().perception.schedule, "mode", "batch")
+    # 这些用例钉的是规则状态机/退出握手语义，按旧的「一相机一窗」调度跑；
+    # 同相机窗口重叠另有专项测试（tests/perception/test_omni_lookback_and_overlap.py）。
+    monkeypatch.setattr(get_settings().perception.schedule, "max_windows_per_camera", 1)
     monkeypatch.setattr(PerceptionEngineProxy, "_init_engine", lambda _: None)
     monkeypatch.setattr("miloco.perception.engine.omni.dedup_embedder.EventEmbedder", MagicMock)
     monkeypatch.setattr("miloco.perception.engine.api._camera_prompt_map", dict)
@@ -981,7 +984,9 @@ async def test_camera_inference_scheduling(
         await callbacks[did](did, pixels, stamp, 0)
 
     def encode_for_simulation(packets, **_kwargs):
-        marker = int(packets[0].all_frames[0][0, 0, 0]) // 25
+        # omni 可能是最近 4s 回看（末帧锚定本窗最后一帧）：marker 取末帧，
+        # 才能代表当前窗口而不是回看里更早的帧。
+        marker = int(packets[0].all_frames[-1][0, 0, 0]) // 25
         return "v" * 1100, {"marker": marker}
 
     loop = asyncio.get_running_loop()
@@ -1060,7 +1065,8 @@ async def test_camera_inference_scheduling(
                     # 后一帧封住上一窗。等 A 提交上一窗，再送帧，避免积压时取最新窗掩盖时序。
                     previous = marker - 1
                     await wait_for(lambda: (
-                        (FIRST_CAMERA, previous) in finished and FIRST_CAMERA not in scheduler._running
+                        (FIRST_CAMERA, previous) in finished
+                        and not scheduler._running.get(FIRST_CAMERA)
                     ))
                     if marker == 2:
                         await wait_for(lambda: (SECOND_CAMERA, 1, scheduled_mode) in started)

@@ -1603,6 +1603,9 @@ async def omni_health_stream():
 
 
 class PerceptionConfigBody(BaseModel):
+    # 快速模式预设开关：开启时强制 2s 窗口 + 4s/4 帧回看 + per_camera 并发；
+    # 关闭回到 4s/batch。写 perception.fast_mode，并同步写预设的窗口/调度细节。
+    fast_mode: bool | None = None
     video_short_edge: int | None = Field(default=None, ge=64, le=2160)
     omni_fps: int | None = Field(default=None, ge=1, le=30)
     omni_visual_input_mode: Literal["video", "image"] | None = None
@@ -1658,6 +1661,7 @@ def _perception_config_payload() -> dict:
     service = getattr(manager, "perception_service", None)
     window_size_effective = service.window_size_effective if service is not None else None
     return {
+        "fast_mode": s.perception.fast_mode,
         "video_short_edge": inp.get("video_short_edge", 512),
         "omni_fps": inp.get("omni_fps", 1),
         "omni_fps_effective": service.omni_fps_effective if service is not None else None,
@@ -1666,7 +1670,9 @@ def _perception_config_payload() -> dict:
         "window_size_effective": window_size_effective,
         "schedule_mode": s.perception.schedule.mode,
         "schedule_available": service is not None and service.schedule_available,
-        "schedule_effective": service.schedule_mode if service is not None else "batch",
+        "schedule_effective": (
+            service.schedule_mode if service is not None else s.perception.schedule.mode
+        ),
         # 双闸分开暴露:smart_crop_enabled = 用户态(开关位置,取 user_enabled)vs
         # smart_crop_available = 决定开关能不能点(取发版级开关 enabled)。
         # available=false 时前端置灰 + 提示「服务端尚未开放」,避免"开关开着但**发版级闸**
@@ -1706,6 +1712,10 @@ async def _save_perception_config(body: PerceptionConfigBody, current_user: str)
     payload = _perception_config_payload()
     if body.schedule_mode == "per_camera" and not payload["schedule_available"]:
         raise HTTPException(status_code=409, detail="schedule_not_available")
+    if body.fast_mode and not payload["schedule_available"]:
+        # 快速模式依赖 per_camera 调度；没有 camera adapter 时直接拒绝，
+        # 避免写进一个「fast_mode=true 但实际 batch」的半生效状态。
+        raise HTTPException(status_code=409, detail="schedule_not_available")
 
     update: dict = {}
     if body.video_short_edge is not None:
@@ -1722,7 +1732,11 @@ async def _save_perception_config(body: PerceptionConfigBody, current_user: str)
     mode_needs_apply = schedule_changed or (
         body.schedule_mode is not None and body.schedule_mode != payload["schedule_effective"]
     )
-    if mode_needs_apply:
+    if body.fast_mode is not None:
+        # 预设已经写进 update.schedule.mode；强制走 apply，让 runner 重启后切到
+        # per_camera/batch。
+        mode_needs_apply = True
+    if mode_needs_apply and body.schedule_mode is not None:
         update.setdefault("perception", {}).setdefault("schedule", {})["mode"] = body.schedule_mode
     if body.smart_crop_enabled is not None:
         update.setdefault("perception", {}).setdefault("engine", {}).setdefault("crop_enhance", {})[
@@ -1733,6 +1747,18 @@ async def _save_perception_config(body: PerceptionConfigBody, current_user: str)
         # get_settings() 现读,update_shared_config 已含 reset_settings,下个 cycle 即生效,
         # 不参与下方 restart_ok(不需要重启引擎)。
         update.setdefault("perception", {})["min_suggestion_urgency"] = body.min_suggestion_urgency
+    if body.fast_mode is not None:
+        # 预设同时写两个方向：即使客户端只发 {"fast_mode": false}，也把窗口/调度
+        # 从快速预设显式写回旧值，避免 config.json 里残留 2s/per_camera。
+        update.setdefault("perception", {})["fast_mode"] = body.fast_mode
+        if body.fast_mode:
+            collect_preset = {"window_size": 2, "omni_lookback_sec": 4}
+            schedule_preset = {"mode": "per_camera", "max_windows_per_camera": 2}
+        else:
+            collect_preset = {"window_size": 4, "omni_lookback_sec": 0}
+            schedule_preset = {"mode": "batch", "max_windows_per_camera": 1}
+        update.setdefault("perception", {}).setdefault("collect", {}).update(collect_preset)
+        update.setdefault("perception", {}).setdefault("schedule", {}).update(schedule_preset)
     if update:
         # 帧率和窗长还要对比运行时值，让已保存但未生效的配置可用原值重试。
         effective_omni_fps = payload["omni_fps_effective"]
@@ -1741,11 +1767,16 @@ async def _save_perception_config(body: PerceptionConfigBody, current_user: str)
             or (effective_omni_fps is not None and body.omni_fps != effective_omni_fps)
         )
         effective_window_size = payload["window_size_effective"]
-        window_needs_apply = body.window_size is not None and (
-            body.window_size != payload["window_size"]
-            or (effective_window_size is not None and body.window_size != effective_window_size)
-        )
-        target_mode = body.schedule_mode or payload["schedule_mode"]
+        window_needs_apply = (
+            body.window_size is not None and (
+                body.window_size != payload["window_size"]
+                or (effective_window_size is not None and body.window_size != effective_window_size)
+            )
+        ) or body.fast_mode is not None
+        if body.fast_mode is not None:
+            target_mode = "per_camera" if body.fast_mode else "batch"
+        else:
+            target_mode = body.schedule_mode or payload["schedule_mode"]
         if mode_needs_apply or window_needs_apply or omni_fps_needs_apply:
             saved = False
 

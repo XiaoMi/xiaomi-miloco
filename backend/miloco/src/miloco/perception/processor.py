@@ -259,6 +259,14 @@ class PipelineProcessor:
                 self._collector.peek_latest_frame
             )
 
+    def rebuild_engine(self) -> None:
+        """窗口/回看等构造期配置变化后强制重建引擎（runner 重启路径调用）。"""
+        self._perception_engine_proxy.rebuild_for_restart()
+        self.clear_flow_snapshots()
+        self._perception_engine_proxy.set_tierc_frame_provider(
+            self._collector.peek_latest_frame
+        )
+
     @property
     def perception_flow_store(self) -> PerceptionFlowSnapshotStore | None:
         return getattr(self, "_flow_store", None)
@@ -409,7 +417,13 @@ class PipelineProcessor:
 
         settings = get_settings().perception
         omni_timeout_s = (settings.engine.get("omni") or {}).get("timeout") or OmniConfig.timeout
-        timeout_s = max(15.0, float(omni_timeout_s) + settings.collect.window_size)
+        # 同相机最多 K 个窗在飞；deadline 覆盖最坏情况下 K 个 omni 超时/排队，
+        # 否则超时会静默丢掉已经算完的结果。
+        timeout_s = max(
+            15.0,
+            float(omni_timeout_s) * settings.schedule.max_windows_per_camera
+            + settings.collect.window_size,
+        )
 
         async def infer(
             window: DeviceData, can_publish: Callable[[], bool], rules: RealtimeRules,
@@ -422,6 +436,7 @@ class PipelineProcessor:
             def may_publish() -> bool:
                 return current_run() and can_publish()
 
+            # 不做窗口顺序等待：引擎返回（omni 完成）即写日志/更新规则/投递 task。
             async with get_monitor().track_async(NodeName.PROCESSOR, "realtime") as handle:
                 await self._process_realtime_inner(
                     handle, can_publish=may_publish, camera_window=window, window_rules=rules,
@@ -432,6 +447,7 @@ class PipelineProcessor:
             adapter, self._inference_admission, infer, wake,
             capacity=settings.schedule.max_concurrent_cameras,
             timeout_s=timeout_s,
+            max_windows_per_camera=settings.schedule.max_windows_per_camera,
         )
 
     def _publication_guard(self) -> Callable[[], bool]:

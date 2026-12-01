@@ -1918,7 +1918,7 @@ def _prepare_omni_visual_frames(
     # 需要 frame_count/尺寸预先生成序列说明并逐帧编 JPEG, 而 video/image 共用同一份
     # canonical 帧是本设计的 A/B 对照不变量, 故视频路不再边编边缩(上游 #574 的
     # _resize_video_frames 流式生成器与其守护测试 test_video_resize_is_lazy_... 随之
-    # 移除)。量级: omni 帧已下采至 window_size × omni_fps(默认 ≈4 帧), 瞬态额外内存 =
+    # 移除)。量级: omni 帧已下采至 omni_lookback_sec × omni_fps(默认 4 帧), 瞬态额外内存 =
     # 帧数 × target_w × target_h × 3(默认 512 档 ≈ 数 MB; omni_fps=3 + 1080 档 ≈ 数十 MB)。
     # 即"请求字节不变"成立, 但"内存行为不变"不成立 —— 这是有意的取舍。
     from miloco.perception.flow_context import record_media_transform
@@ -2051,7 +2051,7 @@ def _encode_prepared_video_mp4(
         v_stream.height = target_h
         v_stream.pix_fmt = "yuv420p"
         # 单线程理由见 ENCODE_THREADS 定义处。omni 这条在感知窗口关键路径上(编完的
-        # base64 接着送模型),单线程代价仍可忽略:单窗只有 omni_fps×window_size≈4 帧、
+        # base64 接着送模型),单线程代价仍可忽略:单窗只有 omni_lookback_sec×omni_fps≈4 帧、
         # 短边 512,编码耗时远小于后续 omni 调用的秒级往返,不吃窗口预算。
         v_stream.thread_count = ENCODE_THREADS
 

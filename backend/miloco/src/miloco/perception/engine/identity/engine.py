@@ -756,21 +756,23 @@ class IdentityEngine:
     # =========================================================================
 
     def take_fused_pending(self):
-        """fused 模式下从 dispatcher 取出本窗口缓存的 candidates + gallery。"""
+        """fused 模式下从 dispatcher 取出（并移出）本窗口缓存的 candidates + gallery。"""
         if not isinstance(self.dispatcher, FusedDispatcher):
             return None
         return self.dispatcher.take_pending()
 
-    async def deliver_fused_response(self, assignments: list[dict]) -> None:
+    async def deliver_fused_response(
+        self, assignments: list[dict], pending=None,
+    ) -> None:
         if not isinstance(self.dispatcher, FusedDispatcher):
             logger.warning("deliver_fused_response 调用但当前 dispatcher 非 FusedDispatcher")
             return
-        await self.dispatcher.deliver_response(assignments)
+        await self.dispatcher.deliver_response(assignments, pending)
 
-    async def deliver_fused_failure(self, reason: str) -> None:
+    async def deliver_fused_failure(self, reason: str, pending=None) -> None:
         if not isinstance(self.dispatcher, FusedDispatcher):
             return
-        await self.dispatcher.deliver_failure(reason)
+        await self.dispatcher.deliver_failure(reason, pending)
 
     # =========================================================================
     # 公共查询

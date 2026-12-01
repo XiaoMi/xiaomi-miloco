@@ -207,12 +207,12 @@ async def run_omni_fused(
         # omni API / 网络错:_call_omni_messages 已在源头打日志(omni API 调用失败),
         # 这里只做 inflight track 清理 + 上抛,不重复打。
         if candidates:
-            await identity_engine.deliver_fused_failure(str(e))
+            await identity_engine.deliver_fused_failure(str(e), pending)
         raise
     except Exception as e:  # noqa: BLE001 —— payload 构造失败(非 omni 调用)
         logger.error("[omni] payload 构造失败 | %s", e, exc_info=True)
         if candidates:
-            await identity_engine.deliver_fused_failure(str(e))
+            await identity_engine.deliver_fused_failure(str(e), pending)
         raise
 
     # inflight 加固(议题三):把"解析 + 写回 state"整段包进 try/finally。此前这段在 HTTP try 之外——
@@ -252,7 +252,7 @@ async def run_omni_fused(
                 distinguish=distinguish,
                 confidence_cutoff=confidence_cutoff,
             )
-            await identity_engine.deliver_fused_response(assignments)
+            await identity_engine.deliver_fused_response(assignments, pending)
         delivered = True
         return omni_output
     finally:
@@ -261,7 +261,7 @@ async def run_omni_fused(
         # 仅"有候选 且 未走完 deliver"时才回 on_result(failure)、清 inflight。
         if candidates and not delivered:
             await identity_engine.deliver_fused_failure(
-                "run_omni_fused parse/deliver incomplete"
+                "run_omni_fused parse/deliver incomplete", pending
             )
 
 

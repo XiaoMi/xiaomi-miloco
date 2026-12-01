@@ -12,6 +12,8 @@
     "visualInputModeHint": "Both modes use the same visual frames; image mode sends the sequence as individual images.",
     "omniFps": "Frame Rate",
     "omniFpsHint": "Higher frame rate uses more resources",
+    "fastMode": "Fast Mode",
+    "fastModeHint": "2s windows; omni receives the latest 4s as 4 frames; same-camera windows overlap and results are delivered as soon as they finish. Window and scheduling follow the preset while on.",
     "perceptionSchedule": {
       "label": "Perception Scheduling",
       "batch": "Batch",

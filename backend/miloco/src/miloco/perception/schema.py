@@ -19,7 +19,13 @@ import numpy as np
 from numpy.typing import NDArray
 from pydantic import BaseModel, Field, model_validator
 
-from miloco.perception.types import BatchedSnapshot, DeviceSnapshot, PerceptionDevice
+from miloco.perception.types import (
+    BatchedSnapshot,
+    DeviceSnapshot,
+    PerceptionDevice,
+    VideoFrame,
+    VideoStream,
+)
 from miloco.perception.utils import snapshot_from_arrays
 
 logger = logging.getLogger(__name__)
@@ -52,6 +58,15 @@ class CameraWindowSource(Protocol):
     @abstractmethod
     def take_ready_window(self, connection: CameraConnection) -> DeviceData | None:
         """Take the latest ready window for the requested connection."""
+
+    @abstractmethod
+    def take_ready_windows(
+        self, connection: CameraConnection, max_count: int
+    ) -> list[DeviceData]:
+        """Take up to ``max_count`` ready windows, oldest first.
+
+        按相机调度允许同一相机多个窗口在飞；未取出的窗口留在 buffer 等下一次调度。
+        """
 
 
 @dataclass
@@ -133,6 +148,15 @@ class DeviceData:
     decode_video_avg_ms: float = 0.0
     decode_audio_avg_ms: float = 0.0
 
+    # 送 omni 的视频回看（最近 N 秒，跨若干已 drain 窗口）。只用于 omni 视频；
+    # gate/tracker/identity 始终只消费上面的 ``video``（当前 window_size 新窗），
+    # 避免重叠帧被 tracker 重复消费。空列表 = 不回看，沿用原 omni 抽帧路径。
+    omni_lookback: list[DecodedVideoFrame] = field(default_factory=list)
+    omni_lookback_start_unix_ms: int = 0
+    omni_lookback_end_unix_ms: int = 0
+    # 回看时间基：True=unix（生产，epoch 已标定），False=monotonic（测试/未标定）。
+    omni_lookback_is_unix: bool = False
+
     # 背压统计:本 cycle 期间(自上次 drain 起)该设备 stream_buffer 的累计结果。
     # dropped_windows 含两类:put 侧 full_action 硬丢 + drain 侧取最新时跳过的旧窗口
     # (后者数据仍在 _drained 可 peek,action 标 "skip")。
@@ -171,13 +195,55 @@ class DeviceData:
             else float(self.window_end_ms)
         )
 
-        return snapshot_from_arrays(
+        snapshot = snapshot_from_arrays(
             self.meta,
             frames=frames,
             audio=audio_clip,
             start_timestamp=start_ts,
             end_timestamp=end_ts,
         )
+
+        # omni 视频回看：独立于 gate/tracker 消费的 ``video``。时间戳按帧的
+        # unix_ms 保留真实间隔；缺失时均匀铺在回看区间内。
+        if self.omni_lookback:
+            use_unix = bool(
+                self.omni_lookback_is_unix
+                and self.omni_lookback_start_unix_ms
+                and self.omni_lookback_end_unix_ms
+            )
+            look_frames = [
+                df for df in self.omni_lookback if getattr(df, "frame", None) is not None
+            ]
+            if use_unix:
+                look_start = float(self.omni_lookback_start_unix_ms)
+                look_end = float(self.omni_lookback_end_unix_ms)
+            else:
+                # 未标定 unix：用帧自身的 monotonic wall_ms，别拿 2s 主窗口的起止
+                # 去压缩 4s 回看。
+                look_start = float(look_frames[0].wall_ms) if look_frames and look_frames[0].wall_ms else start_ts
+                look_end = float(look_frames[-1].wall_ms) if look_frames and look_frames[-1].wall_ms else end_ts
+            if look_frames:
+                n = len(look_frames)
+                span = max(0.0, look_end - look_start)
+                video_frames = [
+                    VideoFrame(
+                        data=df.frame,
+                        timestamp=(
+                            float(df.unix_ms if use_unix else df.wall_ms)
+                            or look_start + (span * i / max(1, n - 1) if n > 1 else 0.0)
+                        ),
+                    )
+                    for i, df in enumerate(look_frames)
+                ]
+                first = look_frames[0].frame
+                snapshot.omni_video = VideoStream(
+                    frames=video_frames,
+                    width=int(first.shape[1]),
+                    height=int(first.shape[0]),
+                )
+                snapshot.omni_start_timestamp = look_start
+                snapshot.omni_end_timestamp = look_end
+        return snapshot
 
     def select_representative_frames(
         self, max_frames: int | None = None

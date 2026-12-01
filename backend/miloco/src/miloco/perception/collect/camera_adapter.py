@@ -19,6 +19,7 @@ did is only used for the underlying SDK stream (sub/unsub) calls.
 from __future__ import annotations
 
 import logging
+import math
 import time
 from dataclasses import dataclass, field
 from itertools import count
@@ -467,12 +468,23 @@ class CameraDeviceAdapter(BaseDeviceAdapter):
         # did 是合成 did（多通道带 ``:ch{n}`` 后缀）；SDK 建流用物理 did + 通道号。
         physical_did, channel = split_channel_did(did)
 
+        # _drained 保留量必须覆盖：omni 回看跨的窗数 + 同相机在飞窗数（按序处理积压时，
+        # 最旧在飞窗的回看仍要能取到）。默认 4s/2s + 2 = 4 个窗。
+        lookback_windows = (
+            math.ceil(collect_cfg.omni_lookback_sec / collect_cfg.window_size)
+            if collect_cfg.omni_lookback_sec > 0
+            else 0
+        )
+        inflight_windows = get_settings().perception.schedule.max_windows_per_camera
+        buffer_max_windows = max(
+            collect_cfg.max_windows, lookback_windows + inflight_windows
+        )
         state = _CameraDeviceState(
             did=did,
             sync_buffer=MultiTrackSyncBuffer(
                 track_names=_CAMERA_TRACKS,
                 window_ms=collect_cfg.window_size * 1000,
-                max_windows=collect_cfg.max_windows,
+                max_windows=buffer_max_windows,
                 on_window_ready=self._on_window_ready,
                 window_settle_ms=collect_cfg.settle_ms,
                 buffer_full_action=collect_cfg.full_action,
@@ -562,6 +574,63 @@ class CameraDeviceAdapter(BaseDeviceAdapter):
             return None
         return self.collect(connection.did)
 
+    def take_ready_windows(
+        self, connection: CameraConnection, limit: int
+    ) -> list[DeviceData]:
+        """按最旧→最新取出至多 ``limit`` 个就绪窗（按相机调度用）。
+
+        与 ``take_ready_window``（只取最新）不同：逐窗返回，未取出的窗留在 buffer
+        里等下一次调度。每个窗各自携带以自身 end 为锚的 omni 视频回看。
+        """
+        if not self.is_current_connection(connection) or limit <= 0:
+            return []
+        state = self._devices.get(connection.did)
+        if not state:
+            return []
+        out: list[DeviceData] = []
+        for _ in range(limit):
+            ready = state.sync_buffer.drain_ready_one()
+            if ready is None:
+                break
+            data = self._device_data_from_ready(state, ready)
+            if data is not None:
+                out.append(data)
+        return out
+
+    def _omni_lookback(self, state, end_wall_ms: int) -> tuple[list, int, int]:
+        """取 ``[end - omni_lookback_sec, end]`` 的视频片段；0/空 = 不启用回看。"""
+        lookback_ms = get_settings().perception.collect.omni_lookback_sec * 1000
+        if lookback_ms <= 0:
+            return [], 0, 0
+        start_wall_ms = end_wall_ms - lookback_ms
+        tracks = state.sync_buffer.peek_range(start_wall_ms, end_wall_ms)
+        frags = tracks.get("decoded_video", [])
+        if not frags:
+            return [], 0, 0
+        frames = [f.data for f in frags]
+        # 优先 unix 时间基；epoch 尚未标定时返回 0，让 to_snapshot 退回
+        # monotonic（与窗口字段同域，且帧时间戳用 wall_ms）。
+        start_unix = self._wall_to_unix(state, start_wall_ms)
+        end_unix = self._wall_to_unix(state, end_wall_ms)
+        if not start_unix or not end_unix:
+            start_unix = end_unix = 0
+        return frames, start_unix, end_unix
+
+    def _device_data_from_ready(self, state, ready) -> DeviceData | None:
+        """把已 drain 的就绪窗打包成 DeviceData，并附上以该窗 end 为锚的回看。"""
+        if not any(ready.tracks.values()):
+            return None
+        lookback, look_start, look_end = self._omni_lookback(state, ready.end_ms)
+        return self._build_device_data(
+            state,
+            ready.tracks,
+            window_start_ms=ready.start_ms,
+            window_end_ms=ready.end_ms,
+            omni_lookback=lookback,
+            omni_lookback_start_ms=look_start,
+            omni_lookback_end_ms=look_end,
+        )
+
     def collect(self, did: str, *, drain: bool = True) -> DeviceData | None:
         """Collect multimodal data from the device's sync buffer.
 
@@ -578,23 +647,7 @@ class CameraDeviceAdapter(BaseDeviceAdapter):
             ready = state.sync_buffer.drain_ready()
             if ready is None or not any(ready.tracks.values()):
                 return None
-            # drain 后立刻拉丢包增量,clear 后给下一 cycle 重新累。
-            dropped, ovf_cnt, max_depth, last_action = (
-                state.sync_buffer.consume_drop_stats()
-            )
-            return self._build_device_data(
-                state,
-                ready.tracks,
-                window_start_ms=ready.start_ms,
-                window_end_ms=ready.end_ms,
-                dropped_windows=dropped,
-                overflow_count=ovf_cnt,
-                max_buffer_depth=max_depth,
-                last_overflow_action=last_action,
-                last_drain_observed_at=ready.last_drain_observed_at,
-                last_drain_ready_depth_before=ready.last_drain_ready_depth_before,
-                last_drain_ready_depth_after=ready.last_drain_ready_depth_after,
-            )
+            return self._device_data_from_ready(state, ready)
         else:
             collect_ms = get_settings().perception.collect.window_size * 1000
             tracks = state.sync_buffer.peek_latest(duration_ms=collect_ms)
@@ -667,6 +720,9 @@ class CameraDeviceAdapter(BaseDeviceAdapter):
         last_drain_observed_at: int | None = None,
         last_drain_ready_depth_before: int | None = None,
         last_drain_ready_depth_after: int | None = None,
+        omni_lookback: list | None = None,
+        omni_lookback_start_ms: int = 0,
+        omni_lookback_end_ms: int = 0,
     ) -> DeviceData | None:
         """Build DeviceData from decoded frame track fragments.
 
@@ -716,6 +772,12 @@ class CameraDeviceAdapter(BaseDeviceAdapter):
             last_drain_observed_at=last_drain_observed_at,
             last_drain_ready_depth_before=last_drain_ready_depth_before,
             last_drain_ready_depth_after=last_drain_ready_depth_after,
+            omni_lookback=omni_lookback or [],
+            omni_lookback_start_unix_ms=omni_lookback_start_ms,
+            omni_lookback_end_unix_ms=omni_lookback_end_ms,
+            omni_lookback_is_unix=bool(
+                omni_lookback_start_ms and omni_lookback_end_ms
+            ),
         )
 
     def get_connected_devices(self) -> dict[str, PerceptionDevice]:

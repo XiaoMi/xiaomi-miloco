@@ -824,6 +824,9 @@ export type OmniVisualInputMode = "video" | "image";
 export type PerceptionScheduleMode = "batch" | "per_camera";
 
 export interface PerceptionConfig {
+  /** 快速模式：2s 窗口 + omni 最近 4s/4 帧回看 + 同相机窗口并发（完成即投递）。
+   *  开启时后端强制 window_size=2 / schedule_mode=per_camera；老后端不返此字段。 */
+  fast_mode?: boolean;
   video_short_edge: number;
   omni_fps: number;
   omni_fps_effective?: number | null;

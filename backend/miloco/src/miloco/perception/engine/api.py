@@ -19,6 +19,7 @@ from numpy.typing import NDArray
 
 from miloco.perception.engine.identity.names import build_name_lookup
 from miloco.perception.engine.identity.tier_u import cam_id_from_device_id
+from miloco.perception.engine.window_coordinator import WindowCoordinator
 from miloco.perception.engine_base import BasePerceptionEngine
 from miloco.perception.inference_admission import InferenceAdmissionClosed
 from miloco.perception.snapshot_context import get_event_artifacts
@@ -353,9 +354,12 @@ class PerceptionEngine(BasePerceptionEngine):
         self._global_frame_index = 0
         self._camera_frame_indices: dict[str, int] = {}
         self._camera_scheduling = False
+        # per-camera prepare/send/finalize 顺序协调（同相机相邻窗口 omni 重叠）。
+        self._window_coordinator = WindowCoordinator()
 
     def set_camera_scheduling(self, enabled: bool) -> None:
         self._camera_scheduling = enabled
+        self._window_coordinator.reset()
         if not enabled and self._camera_frame_indices:
             self._global_frame_index = max(self._global_frame_index, *self._camera_frame_indices.values())
             self._camera_frame_indices.clear()
@@ -1078,6 +1082,49 @@ class PerceptionEngine(BasePerceptionEngine):
         device_trace_ids: dict[str, str] | None = None,
         collect_flow_diagnostics: bool = False,
     ) -> RealtimePerceptionResult | None:
+        """Run full engine batch pipeline with rule evaluation.
+
+        按相机调度时，本调用进入 per-camera coordinator：prepare/finalize 串行，
+        omni HTTP 可与其他窗口重叠。窗口序号由 coordinator 按实际进入顺序分配，
+        被跳过的窗不会留下空洞卡住后序窗口。
+        """
+        if batch.empty:
+            return None
+        artifacts = get_event_artifacts()
+        scheduled_camera = artifacts is not None and artifacts.scheduled_camera
+
+        session = None
+        if scheduled_camera and batch.snapshots:
+            did = batch.snapshots[0].device.did
+            session = self._window_coordinator.session(did)
+            await session.enter()
+        try:
+            return await self._realtime_perceive_impl(
+                batch, rules,
+                on_early_speeches=on_early_speeches,
+                on_early_matched_rules=on_early_matched_rules,
+                on_early_suggestions=on_early_suggestions,
+                trace_id=trace_id,
+                device_trace_ids=device_trace_ids,
+                collect_flow_diagnostics=collect_flow_diagnostics,
+                window_session=session,
+            )
+        finally:
+            if session is not None:
+                await session.finish()
+
+    async def _realtime_perceive_impl(
+        self,
+        batch: BatchedSnapshot,
+        rules: list[dict] | None = None,
+        on_early_speeches: Callable[[list[Speech]], Awaitable[None]] | None = None,
+        on_early_matched_rules: Callable[[list[MatchedRule]], Awaitable[None]] | None = None,
+        on_early_suggestions: Callable[[list[Suggestion]], Awaitable[None]] | None = None,
+        trace_id: str | None = None,
+        device_trace_ids: dict[str, str] | None = None,
+        collect_flow_diagnostics: bool = False,
+        window_session=None,
+    ) -> RealtimePerceptionResult | None:
         """Run full engine batch pipeline with rule evaluation."""
         from miloco.perception.engine.pipeline import run_batch_pipeline
         from miloco.perception.engine.types import OmniContext, RuleCondition
@@ -1146,6 +1193,9 @@ class PerceptionEngine(BasePerceptionEngine):
                 # 到代码（_last_captions 比对、assign_id_and_update_link 语义匹配）。
                 # 空白串归一到 None（build_system_prompt 判空跳过注入）。
                 camera_prompt = (prompt_map.get(did) or "").strip() or None
+                # 注：按相机多窗在飞时，N+1 的 prep 可能在 N 的 omni 返回前完成，
+                # 因此 pending_speech 可能滞后一窗（拿不到紧邻上一窗的语音结果）；
+                # 30s 的轮数预算仍覆盖，且相邻请求本身有 2s 画面重叠。
                 contexts[did] = OmniContext(
                     rule_conditions=device_rules,
                     pending_speech=self._pending_speech.get(did),
@@ -1183,6 +1233,13 @@ class PerceptionEngine(BasePerceptionEngine):
         frame_index = self._global_frame_index
         if scheduled_camera:
             frame_index = self._camera_frame_indices.get(source_did, frame_index)
+            # 同相机窗口可重叠时，N+1 的 prep 在 N 的 omni 未返回时就开始了：
+            # frame_index 必须在 prep 段（仍持 per-camera 锁）立即推进，否则 N+1
+            # 会读到 N 未推进的索引，recheck/GC 周期整体错位。
+            self._camera_frame_indices[source_did] = frame_index + (
+                self._config.input.fps * self._config.input.period_sec
+            )
+
         try:
             result = await run_batch_pipeline(
                 batch,
@@ -1205,26 +1262,38 @@ class PerceptionEngine(BasePerceptionEngine):
                 trace_id=trace_id,
                 device_trace_ids=device_trace_ids,
                 collect_flow_diagnostics=collect_flow_diagnostics,
+                window_session=window_session,
             )
         except Exception as e:
             logger.error("Batch pipeline failed: %s", e, exc_info=True)
             raise  # 让上层 processor 按异常类型分类（OmniError → omni_error_count）
 
-        # 推进全局帧序号——驱动 IdentityEngine recheck 周期与 dead-track GC
-        # 增量按 downsample 后单窗口帧数估算（fps × period_sec），与 run_identity
-        # 内部 ``frame_index_offset + len(gate_packet.frames)`` 语义对齐
-        next_frame_index = frame_index + self._config.input.fps * self._config.input.period_sec
+        # batch 模式推进全局帧序号——驱动 IdentityEngine recheck 周期与 dead-track
+        # GC；scheduled 模式已在 prep 段按相机推进（见上）。
         if scheduled_camera:
-            self._camera_frame_indices[source_did] = next_frame_index
             if not artifacts.can_publish():
                 return RealtimePerceptionResult(skipped=True)
         else:
-            self._global_frame_index = next_frame_index
+            self._global_frame_index += (
+                self._config.input.fps * self._config.input.period_sec
+            )
 
         # Merge all rooms into a single RealtimePerceptionResult
         return self._merge_results(result, contexts, device_rule_map=device_rule_map)
 
     async def on_demand_perceive(
+        self,
+        batch: BatchedSnapshot,
+        query: str,
+    ) -> OnDemandPerceptionResult:
+        """Active query — run exclusively against in-flight scheduled windows."""
+        if not self._camera_scheduling or batch.empty:
+            return await self._on_demand_perceive_impl(batch, query)
+        dids = [s.device.did for s in batch.snapshots]
+        async with self._window_coordinator.exclusive(dids):
+            return await self._on_demand_perceive_impl(batch, query)
+
+    async def _on_demand_perceive_impl(
         self,
         batch: BatchedSnapshot,
         query: str,

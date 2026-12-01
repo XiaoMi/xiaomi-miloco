@@ -12,6 +12,8 @@
     "visualInputModeHint": "两种模式使用相同的画面帧；图片模式将连续帧逐张发送给模型。",
     "omniFps": "帧率",
     "omniFpsHint": "帧率越高，资源占用越多",
+    "fastMode": "快速模式",
+    "fastModeHint": "2s 一窗，omni 带最近 4s/4 帧；同相机窗口并发，omni 完成即投递结果。开启时窗口与调度由预设决定。",
     "perceptionSchedule": {
       "label": "感知调度",
       "batch": "批量处理",

@@ -217,33 +217,43 @@ class FusedDispatcher:
     # ----- Fused-specific API -----
 
     def take_pending(self) -> _FusedPending | None:
-        """取出本窗口缓存的待派发数据。给 omni.py 构建主调用 prompt 时调用。
+        """取出并**移出**本窗口缓存的待派发数据。
 
-        取出后内部 buffer 不立即清空——deliver_response 触发回调后再清。
-        允许多次 take（幂等读取）。
+        同相机相邻窗口可以并发时，N 的 omni 调用与 N+1 的 identity 预处理会重叠：
+        若 take 不清空，N+1 的 ``dispatch`` 会把候选追加进 N 的 pending，随后被 N 的
+        response 一并消费，N+1 的 track 永远 inflight。因此 take 必须 detach，
+        由调用方把 token 显式传回 ``deliver_response`` / ``deliver_failure``。
         """
-        return self._pending
+        pending = self._pending
+        self._pending = None
+        return pending
 
     async def deliver_response(
         self,
         assignments: list[dict],
+        pending: _FusedPending | None = None,
     ) -> None:
         """主调用 response 解析完成后调用。
 
         Args:
             assignments: response 里 ``identity_assignments`` 字段，已解析为 dict 列表。
                 每项含 ``track_id`` / ``person_id`` / ``confidence`` / ``reason`` 字段。
+            pending: ``take_pending()`` 取出的本窗口 token；None 时退回内部槽
+                （兼容旧调用方/测试）。
         """
-        if self._pending is None:
+        if pending is None:
+            pending = self._pending
+            self._pending = None
+        if pending is None:
             logger.debug("fused deliver_response 时无 pending（跳过）")
             return
 
-        on_result = self._pending.on_result
-        candidate_track_ids = {c.track_id for c in self._pending.candidates}
-        batch_size = len(self._pending.candidates)
-        confirmed_pid_owner = self._pending.confirmed_pid_owner
+        on_result = pending.on_result
+        candidate_track_ids = {c.track_id for c in pending.candidates}
+        batch_size = len(pending.candidates)
+        confirmed_pid_owner = pending.confirmed_pid_owner
         # 透传 face_visible 给 on_result：仅用于 confirmed 重审区分"看脸否定"vs"背对弃权"。
-        face_visible_by_tid = {c.track_id: c.face_visible for c in self._pending.candidates}
+        face_visible_by_tid = {c.track_id: c.face_visible for c in pending.candidates}
 
         # 处理 response 中每条 assignment
         seen: set[int] = set()
@@ -290,7 +300,7 @@ class FusedDispatcher:
                 logger.warning("fused on_result 异常 track_id=%d", tid, exc_info=True)
 
         # 候选列表中没在 response 里出现的 track_id：视为 unknown / 失败
-        for cand in self._pending.candidates:
+        for cand in pending.candidates:
             if cand.track_id not in seen:
                 try:
                     await on_result(OmniIdentityResult(
@@ -304,16 +314,18 @@ class FusedDispatcher:
                 except Exception:  # noqa: BLE001
                     logger.warning("fused on_result(missing) 异常 track_id=%d", cand.track_id, exc_info=True)
 
-        # 清 pending
-        self._pending = None
-
-    async def deliver_failure(self, reason: str) -> None:
+    async def deliver_failure(
+        self, reason: str, pending: _FusedPending | None = None,
+    ) -> None:
         """主调用整体失败时（HTTP error / parse fail）触发——给所有候选标失败。"""
-        if self._pending is None:
+        if pending is None:
+            pending = self._pending
+            self._pending = None
+        if pending is None:
             return
-        on_result = self._pending.on_result
-        batch_size = len(self._pending.candidates)
-        for cand in self._pending.candidates:
+        on_result = pending.on_result
+        batch_size = len(pending.candidates)
+        for cand in pending.candidates:
             try:
                 await on_result(OmniIdentityResult(
                     track_id=cand.track_id,
@@ -325,7 +337,6 @@ class FusedDispatcher:
                 ))
             except Exception:  # noqa: BLE001
                 logger.warning("fused on_result(failure) 异常 track_id=%d", cand.track_id, exc_info=True)
-        self._pending = None
 
 
 # =============================================================================

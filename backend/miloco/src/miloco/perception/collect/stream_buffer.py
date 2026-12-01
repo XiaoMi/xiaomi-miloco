@@ -336,7 +336,64 @@ class MultiTrackSyncBuffer:
                 last_drain_ready_depth_after=len(self._ready_queue),
             )
 
+    def drain_ready_one(self) -> ReadyWindow | None:
+        """Drain the **oldest** ready window, leaving newer ready windows queued.
+
+        按相机调度需要逐窗按序处理（N+1 可以在 N 的 omni 未返回时就开始），与
+        ``drain_ready()`` 的「只取最新、其余跳过」语义刻意不同。取出的窗移入
+        ``_drained``，供 ``peek_range`` 回看。
+        """
+        with self._lock:
+            if not self._ready_queue:
+                return None
+
+            drain_observed_at = int(time.time() * 1000)
+            ready_depth_before = len(self._ready_queue)
+            # _ready_queue 按 key(=window_start_ms) 升序入队，popleft 即最旧窗。
+            key = self._ready_queue.popleft()
+            self._ready_keys.discard(key)
+            win = self._windows.pop(key, None)
+            if win is None:
+                return None
+            self._drained.append(win)
+            while len(self._drained) > self._max_windows:
+                self._drained.popleft()
+
+            return ReadyWindow(
+                tracks=win.tracks,
+                start_ms=win.window_start_ms,
+                end_ms=win.window_end_ms,
+                last_drain_observed_at=drain_observed_at,
+                last_drain_ready_depth_before=ready_depth_before,
+                last_drain_ready_depth_after=len(self._ready_queue),
+            )
+
     # ---- Peek (non-consuming) ----
+
+    def peek_range(
+        self, start_wall_ms: int, end_wall_ms: int
+    ) -> dict[str, list[StreamFragment]]:
+        """Peek fragments whose ``wall_ms`` falls in ``[start, end)``.
+
+        以**被处理窗口**的边界为锚（而不是当前最新帧），用于按序处理积压窗时取
+        「该窗最近 N 秒」的 omni 回看，不会锚到更新的窗。合并 ``_drained`` 与
+        active 窗口，不消费；跨窗不变量同 ``peek_latest``（回看深度受
+        ``max_windows × window_ms`` 约束）。
+
+        区间是**半开** ``[start, end)``：窗口边界 ``end`` 上的帧属于下一窗，
+        若包含进来，回看末帧会被下一窗的首帧顶掉（bbox/末帧对齐不变量被破坏）。
+        """
+        with self._lock:
+            all_wins = list(self._drained) + [
+                self._windows[k] for k in sorted(self._windows)
+            ]
+            merged: dict[str, list[StreamFragment]] = {}
+            for win in all_wins:
+                for track, frags in win.tracks.items():
+                    for f in frags:
+                        if start_wall_ms <= f.wall_ms < end_wall_ms:
+                            merged.setdefault(track, []).append(f)
+            return merged
 
     def peek_latest(
         self, duration_ms: int | None = None

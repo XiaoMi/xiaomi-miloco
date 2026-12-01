@@ -504,7 +504,7 @@ def needs_omni_call(
         return False
     if state.status == "pending":
         # 首次识别与翻转重确认都**下窗即派**(inflight 已在上面挡 → 每 omni 窗最多一次):
-        # 一个窗 ~4s 已是 omni 瓶颈, 再加 min_interval(5s) 节流只会拖慢中低置信的多票累积
+        # 一个窗 ~2s 已是 omni 瓶颈, 再加 min_interval(5s) 节流只会拖慢中低置信的多票累积
         # (高置信本就 1 票即 commit、不受影响)。pending 必在几票内落定(commit / 60s 超时 /
         # 连续 None→unknown), 不会无限每窗派。fused 每窗本就跑, 多塞个 candidate 不增 omni
         # 调用次数。注: min_dispatch_interval_sec 形参保留(签名/separate 归档路径), fused

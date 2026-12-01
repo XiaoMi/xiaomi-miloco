@@ -17,7 +17,7 @@ import json
 import logging
 import time
 import uuid
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, nullcontext
 from typing import TYPE_CHECKING
 
 from miloco.config import get_settings
@@ -418,6 +418,17 @@ class PerceptionEngineProxy:
     # 自愈,只靠「重启感知」按钮重建一次。
     _RESTART_RECOVERABLE = _TICK_RECOVERABLE + ("engine_init_failed",)
 
+    def rebuild_for_restart(self) -> None:
+        """Drop the already-closed engine and recreate it with current settings.
+
+        ``runner._finish_stop`` 会先 ``close()`` 引擎，但 ``close()`` 不清实例、
+        状态仍是 ``ready``，``try_reinit`` 因此 no-op —— 窗口/回看这类**构造期**配置
+        会继续用旧引擎。应用设置重启窗口时走本方法强制重建。
+        """
+        self.perception_engine = None
+        self._status = "not_initialized"
+        self._init_engine()
+
     def try_reinit(self, *, include_failed: bool = False) -> bool:
         """补完前置条件后无需重启进程即可重建引擎。
 
@@ -474,8 +485,20 @@ class PerceptionEngineProxy:
             override=engine_cfg.get("identity_engine"),
         )
 
+        # period_sec 必须与采集窗口一致（frame_index stride = fps × period_sec）。
+        # 未在 engine.input 显式配置时跟随 collect.window_size，避免 UI 改窗口后两侧漂移。
+        input_kwargs = dict(engine_cfg.get("input", {}))
+        # period_sec 必须严格跟随采集窗口（frame_index stride = fps × period_sec），
+        # 不能让 engine.input 里的旧值在 UI 改窗口后滞留。
+        input_kwargs["period_sec"] = int(
+            get_settings().perception.collect.window_size
+        )
+        # 回看的唯一真值在 collect 段；engine.input 同键只作历史兼容，不覆盖它。
+        input_kwargs["omni_lookback_sec"] = (
+            get_settings().perception.collect.omni_lookback_sec
+        )
         config = PerceptionConfig(
-            input=InputConfig(**engine_cfg.get("input", {})),
+            input=InputConfig(**input_kwargs),
             gate=GateConfig(**engine_cfg.get("gate", {})),
             identity=IdentityConfig(**identity_kwargs),
             omni=OmniConfig(**omni_kwargs),
@@ -827,7 +850,10 @@ class PerceptionEngineProxy:
         if scheduled_camera:
             if not self._camera_scheduling or len(batch.devices) != 1 or window_rules is None:
                 raise ValueError("a scheduled window requires a single camera and its rule snapshot")
-            lock = self._camera_lock(next(iter(batch.devices)))
+            # 主循环 per-camera 锁会横跨 worker.submit，把同相机窗口完全串行化。
+            # 按相机调度的顺序/互斥改由引擎在 worker loop 上的 WindowCoordinator 负责，
+            # 这样才能在 omni await 期间放开锁、让 N+1 窗继续预处理并发请求。
+            lock = nullcontext()
         async with get_monitor().track_async(NodeName.ENGINE, "perceive") as _eng_h, lock:
             if not self.ready or not _can_publish(artifacts):
                 _eng_h.skip_rolling()

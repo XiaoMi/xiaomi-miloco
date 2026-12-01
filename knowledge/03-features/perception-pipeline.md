@@ -81,7 +81,9 @@ PerceptionEngineProxy 结果后处理
 
 `PerceptionRunner`（`perception/runner.py`）是后台调度器，由窗口就绪事件和采集间隔超时触发。推理在 `perception-infer` 专用线程的事件循环中执行。
 
-`perception.schedule.mode` 默认为 `batch`，可在 Web 设置切为 `per_camera`。按相机调度时，各路独立取最新就绪窗口，受 `perception.schedule.max_concurrent_cameras` 约束。
+`perception.schedule.mode` 默认为 `per_camera`，可在 Web 设置切回 `batch`。按相机调度时，各路独立取就绪窗口，同相机允许 `perception.schedule.max_windows_per_camera` 个窗口在飞（omni HTTP 重叠；gate/identity 预处理按相机串行，结果合并/投递按**完成顺序**，不等窗口顺序），跨相机受 `perception.schedule.max_concurrent_cameras` 约束。
+
+采集窗口默认 2s；每个 omni 请求带最近 `perception.collect.omni_lookback_sec`（默认 4s）的视频、按 `omni_fps`（默认 1）采样，因此相邻请求重叠 2s。gate/tracker/identity 仍只消费当前 2s 新窗口。
 
 #### Gate — 变化门控
 

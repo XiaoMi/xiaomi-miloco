@@ -11,6 +11,8 @@ from dataclasses import replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
+
 from miloco.observability.context import (
     DeviceContext,
     reset_device_context,
@@ -39,7 +41,6 @@ from miloco.perception.engine.omni.omni_client import (
 )
 
 if TYPE_CHECKING:
-    import numpy as np
     from numpy.typing import NDArray
 
     from miloco.perception.engine.identity.engine import IdentityEngine
@@ -47,6 +48,7 @@ if TYPE_CHECKING:
 from miloco.perception.engine.types import (
     BatchPipelineResult,
     DevicePipelineResult,
+    FrameInfo,
     GatePacket,
     GateTrigger,
     IdentityPacket,
@@ -226,7 +228,7 @@ def _downsample_for_omni(
     # per_frame_track_boxes 与 all_frames **同序同长、按下标一一对应**, 必须用同一组下标
     # 同步抽 —— 只抽帧不抽框会让"第 j 帧"配到"第 j 个框"(那是抽稀前另一个时刻的框),
     # 错位量 = idxs[j] - j: 自 step-1 起随 j 递增, 上界 n - len(idxs)(因 idxs[-1] 恒为
-    # n-1)。出厂档 12 帧抽成 4 帧时末帧错位 8 帧、约两秒半。下游单帧人像注入正是拿这
+    # n-1)。抽稀比例越大，末帧错位越多；回看路径则把末帧显式锚定在窗口 end。下游单帧人像注入正是拿这
     # 两者配对裁图, 错位就等于用旧时刻的框去裁当前帧: 人已走开 → 裁到背景或隔壁那个人,
     # 而那张图是绑 track_id 的, 等于给模型喂一个错的身份证据。
     # 长度不符(理论上不该发生: 同一趟 analyze 逐帧 append 而来)时**整份弃用**而非按下标
@@ -246,6 +248,108 @@ def _downsample_for_omni(
         all_frames=frames,
         per_frame_track_boxes=per_frame_boxes,
         frame_info=replace(packet.frame_info, fps=eff_fps),
+    )
+
+
+def _sample_lookback_frames(
+    frames: list[VideoFrame],
+    start_ms: float,
+    end_ms: float,
+    target_count: int,
+) -> list[NDArray[np.uint8]]:
+    """把回看帧按 ``target_count`` 最近邻重采样，**末帧锚定在窗口 end**。
+
+    与 ``DeviceSnapshot.get_frames_at_fps`` 的槽中心采样不同：这里最后一个目标
+    正好是 ``end_ms``，保证 omni 视频末帧 == 本窗最后一帧（``_latest_bbox`` 取自
+    末帧，人像注入/身份对齐依赖这条不变量）。源帧不足时同一帧会被复用。
+    """
+    if not frames or target_count <= 0:
+        return []
+    timestamps = [float(f.timestamp) for f in frames]
+    span = max(0.0, end_ms - start_ms)
+    step = span / target_count if target_count else 0.0
+    if span <= 0 or step <= 0:
+        return [frames[-1].data]
+    targets = [
+        end_ms - (target_count - 1 - i) * step for i in range(target_count)
+    ]
+    out: list[NDArray[np.uint8]] = []
+    idx = 0
+    for target in targets:
+        while (
+            idx < len(timestamps) - 1
+            and abs(timestamps[idx + 1] - target) <= abs(timestamps[idx] - target)
+        ):
+            idx += 1
+        out.append(frames[idx].data)
+    return out
+
+
+def _build_omni_packet(
+    identity_packet: "IdentityPacket",
+    snapshot: DeviceSnapshot,
+    config: "PerceptionConfig",
+) -> "IdentityPacket":
+    """给 omni 的视频包：优先用「最近 N 秒」回看，否则退回窗口内抽帧。
+
+    回看帧按 ``omni_fps`` 最近邻重采样（源帧不足时自动复用，即“帧重复一遍”），
+    并让 ``frame_info`` 的起止跨整个回看区间——编码时长 = 帧数 / fps 才是播放时长。
+    传 ``per_frame_track_boxes`` 时只保留**本窗 tracker 真看过的帧**的框（按数组
+    身份匹配）；更早的回看帧给 ``{}``，避免把上一窗的 track_id 配到别的时刻。
+    """
+    look = snapshot.omni_video
+    lookback_sec = getattr(config.input, "omni_lookback_sec", 0)
+    omni_fps = config.input.omni_fps
+    if lookback_sec <= 0 or look is None or not look.frames or omni_fps <= 0:
+        return _downsample_for_omni(identity_packet, config.input.fps, omni_fps)
+
+    start = float(snapshot.omni_start_timestamp or look.frames[0].timestamp)
+    end = float(snapshot.omni_end_timestamp or look.frames[-1].timestamp)
+    duration_s = (end - start) / 1000.0
+    if duration_s <= 0:
+        return _downsample_for_omni(identity_packet, config.input.fps, omni_fps)
+
+    target_count = max(1, round(duration_s * omni_fps))
+    frames = _sample_lookback_frames(look.frames, start, end, target_count)
+    if not frames:
+        return _downsample_for_omni(identity_packet, config.input.fps, omni_fps)
+
+    boxes: list[dict[int, tuple[int, int, int, int]]] = []
+    if identity_packet.per_frame_track_boxes:
+        by_frame = {
+            id(frame): box
+            for frame, box in zip(
+                identity_packet.all_frames, identity_packet.per_frame_track_boxes
+            )
+        }
+        boxes = [by_frame.get(id(frame), {}) for frame in frames]
+        # 回看末帧锚定窗口 end，与 tracker 的末帧是同一时刻（数组对象不一定相同
+        # —— gate 在 3fps 下采，回看按原始帧取）。末帧框缺失时用本窗末帧框兜底，
+        # 维持「bbox 标在 omni 视频末帧」的不变量。
+        if boxes and not boxes[-1] and identity_packet.per_frame_track_boxes:
+            boxes[-1] = identity_packet.per_frame_track_boxes[-1]
+
+    eff_fps = max(1, round(len(frames) / duration_s))
+    # 音频仍是本窗（2s）的内容，但视频跨 4s：把 2s 音频对齐到视频**尾部**
+    # （前面补静音），否则编码器默认尾部补静音，会让声音落在回看开头。
+    audio = identity_packet.audio_clip
+    if audio.size:
+        target = int(len(frames) / eff_fps * identity_packet.sample_rate)
+        if target > len(audio):
+            audio = np.concatenate(
+                [np.zeros(target - len(audio), dtype=audio.dtype), audio]
+            )
+
+    return replace(
+        identity_packet,
+        all_frames=frames,
+        per_frame_track_boxes=boxes,
+        audio_clip=audio,
+        frame_info=FrameInfo(
+            start_timestamp=start,
+            end_timestamp=end,
+            fps=eff_fps,
+        ),
     )
 
 
@@ -491,6 +595,7 @@ async def run_batch_pipeline(
     trace_id: str | None = None,
     device_trace_ids: dict[str, str] | None = None,
     collect_flow_diagnostics: bool = False,
+    window_session=None,
 ) -> BatchPipelineResult:
     """Run perception pipeline for a batch of devices, grouped by room.
 
@@ -540,6 +645,9 @@ async def run_batch_pipeline(
         room_name: str,
         room_timing: dict[str, Any],
     ) -> DevicePipelineResult:
+        # window_session: scheduled 模式下 per-camera coordinator 的 token。
+        # prepare 段由调用方持锁进入；本函数在 omni await 前 release、返回后 reacquire。
+
         """单设备 gate→identity→omni。封成 per-device 协程是 gather 并发的硬约束：
         ``set_device_context``(ContextVar) 必须在各自 Task 的 context 副本里 set/reset
         —— gather 为每个协程建独立 Task(启动时 copy_context)，DeviceContext 才不会
@@ -575,7 +683,9 @@ async def run_batch_pipeline(
             else None
         )
 
-        # Downsample to target fps at pipeline entry
+        # Downsample to target fps at pipeline entry. 保留原始 snapshot 供 omni 回看
+        # （downsample_snapshot 会丢掉 omni_video；回看帧只进 omni，不进 gate/tracker）。
+        source_snapshot = snapshot
         snapshot = downsample_snapshot(snapshot, config.input.fps)
         if diagnostics is not None:
             diagnostics.pipeline_output_frame_count = len(snapshot.frames)
@@ -584,7 +694,17 @@ async def run_batch_pipeline(
             )
 
         device_name = snapshot.device.name
-        time_window = _fmt_time_window(snapshot.start_timestamp, snapshot.end_timestamp)
+        # prompt/event 的时间窗跟随实际送 omni 的视频跨度：有回看时是最近 N 秒，
+        # 否则是本窗。否则模型看到的画面时长和文本时间窗会对不上。
+        if source_snapshot.omni_video is not None and source_snapshot.omni_video.frames:
+            time_window = _fmt_time_window(
+                source_snapshot.omni_start_timestamp,
+                source_snapshot.omni_end_timestamp,
+            )
+        else:
+            time_window = _fmt_time_window(
+                snapshot.start_timestamp, snapshot.end_timestamp
+            )
         context = contexts.get(did, OmniContext())
         tracking_service = (
             get_tracking_service(did, room_name) if get_tracking_service else None
@@ -807,46 +927,55 @@ async def run_batch_pipeline(
                 and config.identity_engine.enabled
                 and config.identity_engine.omni_call_mode == "fused"
             )
-            # omni 视频用专门下采到 omni_fps 的副本(tracker 已逐帧消费全部 input.fps 帧, 不受影响)
-            omni_packet = _downsample_for_omni(
-                identity_packet, config.input.fps, config.input.omni_fps
-            )
+            # omni 视频：优先用最近 N 秒回看（只进 omni），否则退回窗口内下采。
+            # tracker 已逐帧消费全部 input.fps 帧，回看不影响它的状态。
+            omni_packet = _build_omni_packet(identity_packet, source_snapshot, config)
             if diagnostics is not None:
                 diagnostics.omni_frame_count = len(omni_packet.all_frames)
                 diagnostics.omni_fps = float(omni_packet.frame_info.fps)
                 diagnostics.omni_sample_status = GraphStatus.OK
             # omni 配置热更新:每周期从当前 settings 刷新,web 改完下个周期生效。
             omni_cfg = resolve_live_omni_config(config.omni)
-            if use_fused:
-                omni_output = await run_omni_fused(
-                    [omni_packet], context, omni_cfg, identity_engine,
-                    visual_input_mode=visual_input_mode,
-                )
-            elif omni_cfg.stream:
-                omni_output = await run_omni_batch_stream(
-                    [omni_packet],
-                    context,
-                    omni_cfg,
-                    visual_input_mode=visual_input_mode,
-                    on_early_speeches=_wrap_speeches_cb(
-                        on_early_speeches, room_name, [did], device_name, time_window
-                    ),
-                    on_early_matched_rules=_wrap_matched_rules_cb(
-                        on_early_matched_rules, room_name, [did], time_window
-                    ),
-                    # suggestions 早出经事件链闸门解析（_wrap_suggestions_cb → assign_link），
-                    # 心跳/重复抑制后才外发，与 _merge_results 共用同一去重，避免把
-                    # event="" 的心跳推给 agent。
-                    on_early_suggestions=_wrap_suggestions_cb(
-                        on_early_suggestions, room_name, [did], assign_suggestion_link,
-                        device_name, time_window
-                    ),
-                )
-            else:
-                omni_output = await run_omni_batch(
+            async def _send_omni():
+                if use_fused:
+                    return await run_omni_fused(
+                        [omni_packet], context, omni_cfg, identity_engine,
+                        visual_input_mode=visual_input_mode,
+                    )
+                if omni_cfg.stream:
+                    return await run_omni_batch_stream(
+                        [omni_packet],
+                        context,
+                        omni_cfg,
+                        visual_input_mode=visual_input_mode,
+                        on_early_speeches=_wrap_speeches_cb(
+                            on_early_speeches, room_name, [did], device_name, time_window
+                        ),
+                        on_early_matched_rules=_wrap_matched_rules_cb(
+                            on_early_matched_rules, room_name, [did], time_window
+                        ),
+                        # suggestions 早出经事件链闸门解析（_wrap_suggestions_cb → assign_link），
+                        # 心跳/重复抑制后才外发，与 _merge_results 共用同一去重，避免把
+                        # event="" 的心跳推给 agent。
+                        on_early_suggestions=_wrap_suggestions_cb(
+                            on_early_suggestions, room_name, [did], assign_suggestion_link,
+                            device_name, time_window
+                        ),
+                    )
+                return await run_omni_batch(
                     [omni_packet], context, omni_cfg,
                     visual_input_mode=visual_input_mode,
                 )
+
+            # scheduled 模式：omni await 前放开 per-camera prepare 锁，让 N+1 窗
+            # 继续预处理/发请求；返回后按 seq 等前序窗收尾再重新持锁做 merge。
+            if window_session is not None:
+                window_session.release_for_send()
+            try:
+                omni_output = await _send_omni()
+            finally:
+                if window_session is not None:
+                    await window_session.reacquire_for_finalize()
             room_timing[f"omni_{did}_ms"] = _ms_since(t)
             if diagnostics is not None:
                 diagnostics.omni_status = GraphStatus.OK
