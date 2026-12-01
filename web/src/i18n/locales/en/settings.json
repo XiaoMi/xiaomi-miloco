@@ -13,7 +13,10 @@
     "omniFps": "Frame Rate",
     "omniFpsHint": "Higher frame rate uses more resources",
     "fastMode": "Fast Mode",
-    "fastModeHint": "2s windows; omni receives the latest 4s as 4 frames; same-camera windows overlap and results are delivered as soon as they finish. Window and scheduling follow the preset while on.",
+    "fastModeHint": "Sliding window by window size and step; same-camera windows overlap and results are delivered as soon as they finish. Scheduling is fixed to per-camera while on.",
+    "fastWindow": "Window Size",
+    "fastStep": "Step",
+    "fastWindowHint": "Window is the visual span sent to omni; step is the trigger interval (must be ≤ window). Consecutive requests overlap by (window − step) seconds.",
     "perceptionSchedule": {
       "label": "Perception Scheduling",
       "batch": "Batch",

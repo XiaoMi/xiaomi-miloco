@@ -57,13 +57,23 @@ def test_fast_mode_preset_and_legacy_defaults() -> None:
     assert InputConfig().period_sec == 4
     assert InputConfig().omni_lookback_sec == 0
 
-    # 快速模式开启：preset 强制 2s + 4s 回看 + per_camera 并发。
+    # 快速模式开启：默认窗口 4s / 步长 2s → collect.window_size=2、lookback=4。
     fast = PerceptionSettings(fast_mode=True)
     assert fast.fast_mode is True
+    assert (fast.fast_window_sec, fast.fast_step_sec) == (4, 2)
     assert fast.collect.window_size == 2
     assert fast.collect.omni_lookback_sec == 4
     assert fast.schedule.mode == "per_camera"
     assert fast.schedule.max_windows_per_camera == 2
+
+    # 两个旋钮可扩展：窗口 6s / 步长 3s → step 写 window_size、window 写 lookback。
+    custom = PerceptionSettings(fast_mode=True, fast_window_sec=6, fast_step_sec=3)
+    assert custom.collect.window_size == 3
+    assert custom.collect.omni_lookback_sec == 6
+
+    # 步长不能超过窗口。
+    with pytest.raises(ValueError, match="fast_step_sec"):
+        PerceptionSettings(fast_mode=True, fast_window_sec=2, fast_step_sec=4)
 
 
 def test_drain_ready_one_returns_oldest_and_peek_range_is_half_open() -> None:

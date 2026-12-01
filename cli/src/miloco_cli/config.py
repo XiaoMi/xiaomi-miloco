@@ -234,7 +234,17 @@ _SCHEMA_PATHS: dict[str, tuple[type, Any, str]] = {
     "perception.fast_mode": (
         bool,
         False,
-        "快速模式：2s 一窗 + omni 最近 4s/4 帧回看 + 同相机窗口并发；开启会覆盖窗口/调度细节，重启生效",
+        "快速模式：按窗口大小/步长滑窗 + 同相机窗口并发；开启会覆盖窗口/调度细节，重启生效",
+    ),
+    "perception.fast_window_sec": (
+        int,
+        4,
+        "快速模式窗口大小（秒，送 omni 的观察跨度），重启生效",
+    ),
+    "perception.fast_step_sec": (
+        int,
+        2,
+        "快速模式步长（秒，触发间隔，必须 <= 窗口大小），重启生效",
     ),
     "perception.collect.window_size": (
         int,

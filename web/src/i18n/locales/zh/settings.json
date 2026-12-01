@@ -13,7 +13,10 @@
     "omniFps": "帧率",
     "omniFpsHint": "帧率越高，资源占用越多",
     "fastMode": "快速模式",
-    "fastModeHint": "2s 一窗，omni 带最近 4s/4 帧；同相机窗口并发，omni 完成即投递结果。开启时窗口与调度由预设决定。",
+    "fastModeHint": "按窗口大小/步长滑窗，同相机窗口并发，omni 完成即投递结果。开启时调度固定为按相机处理。",
+    "fastWindow": "窗口大小",
+    "fastStep": "步长",
+    "fastWindowHint": "窗口 = 单次送 omni 的画面跨度；步长 = 触发间隔（必须 ≤ 窗口）。相邻请求重叠（窗口 − 步长）秒。",
     "perceptionSchedule": {
       "label": "感知调度",
       "batch": "批量处理",

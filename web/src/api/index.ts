@@ -824,9 +824,14 @@ export type OmniVisualInputMode = "video" | "image";
 export type PerceptionScheduleMode = "batch" | "per_camera";
 
 export interface PerceptionConfig {
-  /** 快速模式：2s 窗口 + omni 最近 4s/4 帧回看 + 同相机窗口并发（完成即投递）。
-   *  开启时后端强制 window_size=2 / schedule_mode=per_camera；老后端不返此字段。 */
+  /** 快速模式：按「窗口大小 + 步长」滑窗 + 同相机窗口并发（完成即投递）。
+   *  开启时后端按 fast_window_sec/fast_step_sec 写 collect 窗口并切 per_camera；
+   *  老后端不返此字段。 */
   fast_mode?: boolean;
+  /** 快速模式窗口大小（秒，送 omni 的观察跨度）。 */
+  fast_window_sec?: number;
+  /** 快速模式步长（秒，触发间隔，必须 <= 窗口大小）。 */
+  fast_step_sec?: number;
   video_short_edge: number;
   omni_fps: number;
   omni_fps_effective?: number | null;

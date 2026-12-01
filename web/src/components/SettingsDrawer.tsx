@@ -24,6 +24,8 @@ const DEFAULT_MIN_URGENCY: MinSuggestionUrgency = "low";
 // 不在 yaml 里，只在 settings.py::PerceptionSettings 的 pydantic Field（照 yaml 找会找不到）。
 const DEFAULTS: PerceptionConfig = {
   fast_mode: false,
+  fast_window_sec: 4,
+  fast_step_sec: 2,
   video_short_edge: 512,
   omni_fps: 1,
   omni_visual_input_mode: "video",
@@ -57,6 +59,8 @@ export function SettingsDrawer({ open, onClose }: Props) {
   );
   const [windowSize, setWindowSize] = useState(DEFAULTS.window_size);
   const [fastMode, setFastMode] = useState(DEFAULTS.fast_mode === true);
+  const [fastWindowSec, setFastWindowSec] = useState(DEFAULTS.fast_window_sec ?? 4);
+  const [fastStepSec, setFastStepSec] = useState(DEFAULTS.fast_step_sec ?? 2);
   const [perceptionScheduleMode, setPerceptionScheduleMode] =
     useState<PerceptionScheduleMode>("batch");
   // Smart Crop 用户开关。与分辨率档正交（各自独立 dirty / 各自独立生效），
@@ -93,6 +97,8 @@ export function SettingsDrawer({ open, onClose }: Props) {
         setVisualInputMode(c.omni_visual_input_mode ?? "video");
         setWindowSize(c.window_size);
         setFastMode(c.fast_mode === true);
+        setFastWindowSec(c.fast_window_sec ?? 4);
+        setFastStepSec(c.fast_step_sec ?? 2);
         setPerceptionScheduleMode(c.schedule_mode ?? "batch");
         setSmartCrop(c.smart_crop_enabled === true);
         // 老 backend 若不返 min_suggestion_urgency 时回退到"不过滤"默认,与 backend 的
@@ -138,6 +144,11 @@ export function SettingsDrawer({ open, onClose }: Props) {
   const perceptionScheduleAvailable = config?.schedule_available === true;
   const fastModeDirty =
     config != null && fastMode !== (config.fast_mode === true);
+  const fastCfgDirty =
+    config != null &&
+    fastMode &&
+    (fastWindowSec !== (config.fast_window_sec ?? 4) ||
+      fastStepSec !== (config.fast_step_sec ?? 2));
   const perceptionScheduleDirty =
     perceptionScheduleAvailable &&
     (perceptionScheduleMode !== (config?.schedule_mode ?? "batch") ||
@@ -145,6 +156,7 @@ export function SettingsDrawer({ open, onClose }: Props) {
   const perceptionDirty =
     config != null &&
     (fastModeDirty ||
+      fastCfgDirty ||
       videoShortEdge !== config.video_short_edge ||
       omniFps !== config.omni_fps ||
       (config.omni_fps_effective != null && omniFps !== config.omni_fps_effective) ||
@@ -181,6 +193,9 @@ export function SettingsDrawer({ open, onClose }: Props) {
       if (perceptionDirty) {
         const updated = await updatePerceptionConfig({
           ...(fastModeDirty ? { fast_mode: fastMode } : {}),
+          ...(fastMode && (fastModeDirty || fastCfgDirty)
+            ? { fast_window_sec: fastWindowSec, fast_step_sec: fastStepSec }
+            : {}),
           video_short_edge: videoShortEdge,
           omni_fps: omniFps,
           omni_visual_input_mode: visualInputMode,
@@ -192,6 +207,8 @@ export function SettingsDrawer({ open, onClose }: Props) {
         });
         setConfig(updated);
         setFastMode(updated.fast_mode === true);
+        setFastWindowSec(updated.fast_window_sec ?? 4);
+        setFastStepSec(updated.fast_step_sec ?? 2);
         setWindowSize(updated.window_size);
         setPerceptionScheduleMode(updated.schedule_mode ?? "batch");
         setSmartCrop(updated.smart_crop_enabled === true);
@@ -242,9 +259,9 @@ export function SettingsDrawer({ open, onClose }: Props) {
     setFastMode((prev) => {
       const next = !prev;
       // 快速模式是一组预设：UI 同步显示预设值，保存时后端会再次强制写盘
-      // （window_size/omni_lookback_sec/schedule.mode/max_windows_per_camera）。
+      // （window_size=fast_step_sec / omni_lookback_sec=fast_window_sec / per_camera）。
       if (next) {
-        setWindowSize(2);
+        setWindowSize(fastStepSec);
         setPerceptionScheduleMode("per_camera");
       } else {
         setWindowSize(DEFAULTS.window_size);
@@ -260,6 +277,8 @@ export function SettingsDrawer({ open, onClose }: Props) {
     setVisualInputMode(DEFAULTS.omni_visual_input_mode);
     setWindowSize(DEFAULTS.window_size);
     setFastMode(DEFAULTS.fast_mode === true);
+    setFastWindowSec(DEFAULTS.fast_window_sec ?? 4);
+    setFastStepSec(DEFAULTS.fast_step_sec ?? 2);
     if (perceptionScheduleAvailable) setPerceptionScheduleMode("batch");
     // 同 scheduler：不可用（发版级开关未放开，置灰）时不动视觉，否则会拨出一个恒不 dirty 的值
     if (smartCropAvailable) setSmartCrop(DEFAULTS.smart_crop_enabled === true);
@@ -502,7 +521,84 @@ export function SettingsDrawer({ open, onClose }: Props) {
                 </div>
               </div>
 
-              {/* 感知窗口 */}
+              {/* 快速模式：窗口大小（观察跨度）+ 步长（触发间隔） */}
+              {fastMode && (
+                <>
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <label className="text-body font-medium text-text-primary">
+                        {t("settings.fastWindow")}
+                      </label>
+                      <span className="text-body text-text-primary font-semibold">
+                        {fastWindowSec} {t("settings.windowSizeUnit")}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={2}
+                      max={10}
+                      step={1}
+                      value={fastWindowSec}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        setFastWindowSec(v);
+                        // 步长不能超过窗口；窗口调小时同步夹住步长与 legacy 窗长。
+                        setFastStepSec((s) => Math.min(s, v));
+                        setWindowSize((s) => Math.min(s, v));
+                      }}
+                      className="settings-slider w-full"
+                      style={{
+                        background: `linear-gradient(to right, var(--color-brand-primary, #ff6900) ${((fastWindowSec - 2) / 8) * 100}%, var(--color-border, #e5e5e5) ${((fastWindowSec - 2) / 8) * 100}%)`,
+                      }}
+                    />
+                    <div className="flex justify-between text-caption text-text-tertiary">
+                      <span>2 {t("settings.windowSizeUnit")}</span>
+                      <span>10 {t("settings.windowSizeUnit")}</span>
+                    </div>
+                  </div>
+
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <label className="text-body font-medium text-text-primary">
+                        {t("settings.fastStep")}
+                      </label>
+                      <span className="text-body text-text-primary font-semibold">
+                        {fastStepSec} {t("settings.windowSizeUnit")}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={1}
+                      max={fastWindowSec}
+                      step={1}
+                      value={fastStepSec}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        setFastStepSec(v);
+                        setWindowSize(v);
+                      }}
+                      className="settings-slider w-full"
+                      style={{
+                        background: `linear-gradient(to right, var(--color-brand-primary, #ff6900) ${
+                          fastWindowSec > 1 ? ((fastStepSec - 1) / (fastWindowSec - 1)) * 100 : 100
+                        }%, var(--color-border, #e5e5e5) ${
+                          fastWindowSec > 1 ? ((fastStepSec - 1) / (fastWindowSec - 1)) * 100 : 100
+                        }%)`,
+                      }}
+                    />
+                    <div className="flex justify-between text-caption text-text-tertiary">
+                      <span>1 {t("settings.windowSizeUnit")}</span>
+                      <span>{fastWindowSec} {t("settings.windowSizeUnit")}</span>
+                    </div>
+                    <p className="text-caption text-text-tertiary">
+                      {t("settings.fastWindowHint")}
+                    </p>
+                  </div>
+                </>
+              )}
+
+              {/* 感知窗口（快速模式关闭时的旧窗口/步长口径） */}
+              {!fastMode && (
               <div className="space-y-2.5">
                 <div className="flex items-center justify-between">
                   <label className="text-body font-medium text-text-primary">
@@ -530,6 +626,7 @@ export function SettingsDrawer({ open, onClose }: Props) {
                   <span>{WINDOW_MAX} {t("settings.windowSizeUnit")}</span>
                 </div>
               </div>
+              )}
 
               {/* 事件提醒 —— urgency 过滤(3-stop slider,与感知窗口视觉对齐) */}
               <div className="space-y-2.5">

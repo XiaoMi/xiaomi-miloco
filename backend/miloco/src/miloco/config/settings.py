@@ -344,10 +344,19 @@ class PerceptionSettings(BaseModel):
     fast_mode: bool = Field(
         default=False,
         description=(
-            "快速模式：2s 一窗 + omni 最近 4s/4 帧回看 + 同相机窗口并发（omni 完成即投递）。"
-            "开启时强制 collect.window_size=2、omni_lookback_sec=4、schedule.mode=per_camera、"
-            "max_windows_per_camera=2；关闭回到 4s/batch 旧行为。"
+            "快速模式：按「窗口大小 + 步长」滑窗 + 同相机窗口并发（omni 完成即投递）。"
+            "开启时按 fast_window_sec/fast_step_sec 写 collect.omni_lookback_sec/"
+            "collect.window_size，并切 per_camera + max_windows_per_camera=2；"
+            "关闭回到 4s/batch 旧行为。"
         ),
+    )
+    # 快速模式的两个旋钮：窗口 = 送 omni 的观察跨度（秒），步长 = 触发间隔（秒）。
+    # 步长必须 <= 窗口；连续请求重叠 (窗口 - 步长) 秒。
+    fast_window_sec: int = Field(
+        default=4, ge=1, le=60, description="快速模式窗口大小（秒，送 omni 的观察跨度）"
+    )
+    fast_step_sec: int = Field(
+        default=2, ge=1, le=60, description="快速模式步长（秒，触发间隔，必须 <= 窗口大小）"
     )
     log_ttl: int = Field(default=30, description="感知日志保留天数")
     min_suggestion_urgency: Literal["low", "medium", "high"] = Field(
@@ -418,9 +427,11 @@ class PerceptionSettings(BaseModel):
         本身是 4s/batch 的旧行为）。UI 在快速模式下会置灰窗口/调度控件，避免
         「改了也被预设覆盖」的错觉。
         """
+        if self.fast_step_sec > self.fast_window_sec:
+            raise ValueError("fast_step_sec must be <= fast_window_sec")
         if self.fast_mode:
-            self.collect.window_size = 2
-            self.collect.omni_lookback_sec = 4
+            self.collect.window_size = self.fast_step_sec
+            self.collect.omni_lookback_sec = self.fast_window_sec
             self.schedule.mode = "per_camera"
             self.schedule.max_windows_per_camera = 2
         return self
