@@ -9,11 +9,12 @@ import errno
 import logging
 import socket
 import struct
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from miot.lan import MIoTLan, _MIoTLanDevice
 from miot.network import MIoTNetwork
+from miot.types import InterfaceStatus
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -44,6 +45,54 @@ async def test_init_socket_skips_unavailable_iface():
     created = [call.kwargs.get("if_name") for call in mock_create.call_args_list]
     assert "eth0" in created
     assert "ghost" not in created
+
+
+@pytest.mark.asyncio
+async def test_network_add_recovers_when_initial_interface_set_was_empty():
+    miot_lan = _make_mock_lan()
+    miot_lan._net_ifs.clear()
+    miot_lan._network.network_info = {"enp2s0": MagicMock()}
+    miot_lan.init_async = AsyncMock()
+
+    await miot_lan._MIoTLan__on_network_info_change_external_async(
+        status=InterfaceStatus.ADD, info=MagicMock(name="enp2s0")
+    )
+
+    assert "enp2s0" in miot_lan._net_ifs
+    miot_lan.init_async.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("initialized", [False, True])
+async def test_network_add_rejects_unselected_interface(initialized):
+    miot_lan = _make_mock_lan(net_ifs=["eth0"])
+    miot_lan._init_done = initialized
+    miot_lan._network.network_info = {"wlan0": MagicMock()}
+    miot_lan.init_async = AsyncMock()
+    miot_lan.deinit_async = AsyncMock()
+
+    await miot_lan._MIoTLan__on_network_info_change_external_async(
+        status=InterfaceStatus.ADD, info=MagicMock(name="wlan0")
+    )
+
+    assert miot_lan._net_ifs == {"eth0"}
+    assert miot_lan._available_net_ifs == {"wlan0"}
+    miot_lan.init_async.assert_not_awaited()
+    miot_lan.deinit_async.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_network_add_resumes_selected_interface_without_expanding_selection():
+    miot_lan = _make_mock_lan(net_ifs=["eth0"])
+    miot_lan._network.network_info = {"eth0": MagicMock(), "wlan0": MagicMock()}
+    miot_lan.init_async = AsyncMock()
+
+    await miot_lan._MIoTLan__on_network_info_change_external_async(
+        status=InterfaceStatus.ADD, info=MagicMock(name="eth0")
+    )
+
+    assert miot_lan._net_ifs == {"eth0"}
+    miot_lan.init_async.assert_awaited_once()
 
 
 # ---------------------------------------------------------------------------

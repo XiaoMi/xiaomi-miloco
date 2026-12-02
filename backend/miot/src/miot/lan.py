@@ -935,6 +935,8 @@ class MIoTLan:
             await self.deinit_async()
             self._available_net_ifs = available_net_ifs
             return
+        if not self._net_ifs:
+            self._net_ifs.update(available_net_ifs)
         if self._net_ifs.isdisjoint(available_net_ifs):
             _LOGGER.info("no valid net_ifs")
             await self.deinit_async()
