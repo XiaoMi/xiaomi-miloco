@@ -378,31 +378,36 @@ class MIoTLan:
         handler: Callable[[str, MIoTLanDeviceInfo, Any], Coroutine],
         handler_ctx: Any = None,
     ) -> bool:
-        """Register status changed."""
-        if not self._init_done:
-            return False
-        try:
-            self._internal_loop.call_soon_threadsafe(
-                self.__register_status_changed,
-                _MIoTLanRegDeviceData(
-                    key=key, handler=handler, handler_ctx=handler_ctx
-                ),
+        """Register status changes, retaining subscriptions while initialization waits."""
+        async with self._init_lock:
+            data = _MIoTLanRegDeviceData(
+                key=key, handler=handler, handler_ctx=handler_ctx
             )
-            return True
-        except RuntimeError:
-            return False
+            if not self._init_done:
+                self.__register_status_changed(data)
+                return True
+            try:
+                self._internal_loop.call_soon_threadsafe(
+                    self.__register_status_changed, data
+                )
+                return True
+            except RuntimeError:
+                return False
 
     async def unregister_status_changed_async(self, key: str) -> bool:
         """Unregister status changed."""
-        if not self._init_done:
-            return False
-        try:
-            self._internal_loop.call_soon_threadsafe(
-                self.__unregister_status_changed, _MIoTLanUnregDeviceData(key=key)
-            )
-            return True
-        except RuntimeError:
-            return False
+        async with self._init_lock:
+            data = _MIoTLanUnregDeviceData(key=key)
+            if not self._init_done:
+                self.__unregister_status_changed(data)
+                return True
+            try:
+                self._internal_loop.call_soon_threadsafe(
+                    self.__unregister_status_changed, data
+                )
+                return True
+            except RuntimeError:
+                return False
 
     async def ping_async(
         self, if_name: Optional[str] = None, target_ip: Optional[str] = None

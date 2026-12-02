@@ -5,10 +5,12 @@
 MIoT Lan Test.
 """
 
+import asyncio
 import errno
 import logging
 import socket
 import struct
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -55,7 +57,7 @@ async def test_network_add_recovers_when_initial_interface_set_was_empty():
     miot_lan.init_async = AsyncMock()
 
     await miot_lan._MIoTLan__on_network_info_change_external_async(
-        status=InterfaceStatus.ADD, info=MagicMock(name="enp2s0")
+        status=InterfaceStatus.ADD, info=SimpleNamespace(name="enp2s0")
     )
 
     assert "enp2s0" in miot_lan._net_ifs
@@ -72,7 +74,7 @@ async def test_network_add_rejects_unselected_interface(initialized):
     miot_lan.deinit_async = AsyncMock()
 
     await miot_lan._MIoTLan__on_network_info_change_external_async(
-        status=InterfaceStatus.ADD, info=MagicMock(name="wlan0")
+        status=InterfaceStatus.ADD, info=SimpleNamespace(name="wlan0")
     )
 
     assert miot_lan._net_ifs == {"eth0"}
@@ -88,11 +90,60 @@ async def test_network_add_resumes_selected_interface_without_expanding_selectio
     miot_lan.init_async = AsyncMock()
 
     await miot_lan._MIoTLan__on_network_info_change_external_async(
-        status=InterfaceStatus.ADD, info=MagicMock(name="eth0")
+        status=InterfaceStatus.ADD, info=SimpleNamespace(name="eth0")
     )
 
     assert miot_lan._net_ifs == {"eth0"}
     miot_lan.init_async.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_status_subscription_survives_delayed_network_initialization():
+    network = MagicMock()
+    network.network_info = {}
+    network.register_info_changed_async = AsyncMock()
+    miot_lan = MIoTLan(net_ifs=[], network=network)
+    notified = asyncio.Event()
+    handler = AsyncMock(side_effect=lambda *args: notified.set())
+    info = MagicMock()
+    context = object()
+
+    with (
+        patch.object(miot_lan, "_MIoTLan__init_socket"),
+        patch.object(miot_lan, "_MIoTLan__scan_devices"),
+        patch.object(miot_lan, "OT_PROBE_INTERVAL_MIN", 0),
+    ):
+        try:
+            await miot_lan.init_async()
+            assert not miot_lan._init_done
+            assert await miot_lan.register_status_changed_async(
+                "miot_client", handler, context
+            )
+            network.network_info = {"eth0": SimpleNamespace(name="eth0")}
+            await miot_lan._MIoTLan__on_network_info_change_external_async(
+                InterfaceStatus.ADD, network.network_info["eth0"]
+            )
+            assert miot_lan._init_done
+            miot_lan.internal_loop.call_soon_threadsafe(
+                miot_lan.broadcast_device_info_changed, "device1", info
+            )
+            await asyncio.wait_for(notified.wait(), timeout=2)
+            handler.assert_awaited_once_with("device1", info, context)
+        finally:
+            await miot_lan.deinit_async()
+
+
+@pytest.mark.asyncio
+async def test_status_subscription_can_be_removed_before_initialization():
+    miot_lan = _make_mock_lan()
+    handler = AsyncMock()
+    assert await miot_lan.register_status_changed_async("miot_client", handler)
+    assert await miot_lan.unregister_status_changed_async("miot_client")
+
+    miot_lan.broadcast_device_info_changed("device1", MagicMock())
+
+    handler.assert_not_called()
+    assert not miot_lan._callbacks_device_status_changed
 
 
 # ---------------------------------------------------------------------------
