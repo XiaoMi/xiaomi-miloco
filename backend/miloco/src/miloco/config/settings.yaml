@@ -94,8 +94,26 @@ perception:
       #   omni_fps —— 送 omni 的视频帧率, 与 fps 解耦; omni 已是瓶颈, 不随 tracker 提频涨
       fps: 3
       omni_fps: 1
-      video_short_edge: 512
+      video_short_edge: 512   # 目标框高度；宽度=2×高度（512 → 1024×512；变焦入口默认跟随）
       omni_visual_input_mode: video
+      # 拉流画质: low=子码流(省带宽/CPU), high=主码流(变焦裁切保留更多细节)。
+      # 感知入口会立刻裁切并缩到 digital_zoom_output_short_edge，所以高码流不会
+      # 在 sync buffer / 管线里长期驻留。改这两组配置需重启后端。
+      camera_video_quality: high
+      # 数码变焦: 1.0=不裁切；>1 时按 digital_zoom_x/y(0-1 归一化中心)裁切，
+      # 再等比缩到短边 digital_zoom_output_short_edge 后进入管线。
+      digital_zoom: 1.0
+      digital_zoom_x: 0.5
+      digital_zoom_y: 0.5
+      # 0=跟随 video_short_edge（推荐，让入口对齐 Omni 目标、Omni 端无需放大）；
+      # >0 时独立指定一个更小/更大的入口**目标框高度**（宽度=2×高度）。
+      digital_zoom_output_short_edge: 0
+      # 归一化框选 "x,y,w,h"(相对整帧, 0-1); 非空时优先于 digital_zoom 中心裁切。
+      # 这是全局缺省值，仅在摄像头没有独立条目时生效。
+      digital_zoom_rect: ""
+      # 按摄像头 DID 的独立框选 {"<did>": "x,y,w,h"}；命中时完全覆盖全局值，
+      # 空串表示该机位显式不裁切。网页「框选变焦」按当前摄像头写入这里。
+      digital_zoom_rects: {}
     # Smart Crop(智能裁切增强): 推理前定向裁切活动区域, 送更高等效分辨率的局部视频 + 全景参考帧。
     # 与 video_short_edge 正交 —— 裁不裁看这里, 多清晰看 video_short_edge; crop 视频等比放到
     # 逐轴贴住同档全景画面、参考帧只缩不放, 都跟着用户档走。热读、免重启。

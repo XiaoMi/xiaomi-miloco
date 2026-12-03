@@ -1901,8 +1901,14 @@ def _encode_target_wh(w0: int, h0: int, short_edge: int) -> tuple[int, int]:
 
     crop 的逐轴上限要跟「同档全景画面」比,那个画面就是本函数在原生帧上的结果 ——
     两处必须逐像素一致(含 //2*2 偶数对齐),所以共用一份实现而不是各算一遍。
+
+    ``short_edge`` 是目标框的高度，宽度为 2×（默认 512 → 1024×512）。输出按
+    宽高比缩放进这个框，至少一条边贴住框边，且不超过框。上游
+    ``digital_zoom_output_short_edge`` 默认跟随同一值，让这里通常无重采样。
     """
-    scale = short_edge / min(h0, w0)
+    target_w = short_edge * 2
+    target_h = short_edge
+    scale = min(target_w / w0, target_h / h0)
     return int(w0 * scale) // 2 * 2, int(h0 * scale) // 2 * 2
 
 
@@ -1912,6 +1918,7 @@ def _prepare_omni_visual_frames(
     fps: int,
     short_edge: int,
     duration_s: float = 0.0,
+    target_wh: tuple[int, int] | None = None,
 ) -> PreparedVisualFrames | None:
     """Create the canonical BGR frame sequence shared by video/image modes."""
     # 内存取舍(相对 #574 的 lazy resize): 本函数把整窗缩放帧物化成一份 list —— 图片路
@@ -1929,20 +1936,16 @@ def _prepare_omni_visual_frames(
     if first.ndim != 3 or first.shape[2] != 3 or first.size == 0:
         raise ValueError("invalid omni visual frame at index 0")
     h0, w0 = first.shape[:2]
-    target_w, target_h = _encode_target_wh(w0, h0, short_edge)
+    target_w, target_h = (
+        target_wh
+        if target_wh is not None
+        else _encode_target_wh(w0, h0, short_edge)
+    )
     if target_w <= 0 or target_h <= 0:
         raise ValueError(f"invalid omni target size: {target_w}x{target_h}")
-    scale = short_edge / min(h0, w0)
-    # 缩小用 INTER_AREA(区域平均,抗锯齿最好);放大时 INTER_AREA 会退化成近似最近邻
-    # (它按源像素落到的目标格子做平均,放大时每格只摊到一个源像素),必须换重采样核。
-    # LANCZOS4 是离线对照里实测的那一个(与 CUBIC 统计上无法区分 p=0.63,取被测过的)。
-    #
-    # 注意 scale **没有钳到 1.0**,本函数被全景 / query / legacy / crop 四条路径共用,
-    # 所以「源短边 < 目标短边」时它们同样走放大分支 —— miloco 恒定拉相机子码流(LOW,
-    # 见「全链分辨率」表②),其像素数由机型决定;离线实测到 720p,此时用户选 768/1080
-    # 档就命中(scale=1.07 / 1.50),是常见配置而非边角。这条路径本来就在放大,只是此前
-    # 用的是退化成最近邻的 INTER_AREA;换核后画质更好但**编码字节会变**,落盘 clip.mp4
-    # 随之变化。即:双闸全关的用户走的也是被本行改过的路径,不是零回归。
+    # 全景按 2*short_edge × short_edge 目标框；Smart Crop 传入逐轴贴住全景的
+    # 显式 target_wh，两者都按目标网格决定插值核。
+    scale = max(target_w / w0, target_h / h0)
     interp = cv2.INTER_LANCZOS4 if scale > 1.0 else cv2.INTER_AREA
     prepared: list[NDArray[np.uint8]] = []
     for index, frame in enumerate(frames):
@@ -2052,7 +2055,7 @@ def _encode_prepared_video_mp4(
         v_stream.pix_fmt = "yuv420p"
         # 单线程理由见 ENCODE_THREADS 定义处。omni 这条在感知窗口关键路径上(编完的
         # base64 接着送模型),单线程代价仍可忽略:单窗只有 omni_fps×window_size≈4 帧、
-        # 短边 512,编码耗时远小于后续 omni 调用的秒级往返,不吃窗口预算。
+        # 最长边 512,编码耗时远小于后续 omni 调用的秒级往返,不吃窗口预算。
         v_stream.thread_count = ENCODE_THREADS
 
         # Audio stream (if enough samples for AAC)
@@ -2116,12 +2119,31 @@ def _encode_prepared_video_mp4(
 # =============================================================================
 
 
+def _letterbox_square(
+    image: NDArray[np.uint8], size: int, fill: int = 114
+) -> NDArray[np.uint8]:
+    """等比缩放使最长边 = size，空余填灰（114），避免固定方形输入把 crop 拉伸变形。"""
+    h, w = int(image.shape[0]), int(image.shape[1])
+    if h <= 0 or w <= 0:
+        return image
+    scale = min(size / w, size / h)
+    new_w = max(1, int(round(w * scale)))
+    new_h = max(1, int(round(h * scale)))
+    interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LANCZOS4
+    resized = cv2.resize(image, (new_w, new_h), interpolation=interp)
+    canvas = np.full((size, size, 3), fill, dtype=np.uint8)
+    x0 = (size - new_w) // 2
+    y0 = (size - new_h) // 2
+    canvas[y0 : y0 + new_h, x0 : x0 + new_w] = resized
+    return canvas
+
+
 def _encode_crops(edge_packet: IdentityPacket) -> list[dict[str, str]]:
     """Encode tracker crop images (not panoramic — video already has full scene)."""
     crops: list[dict[str, str]] = []
     for frame in edge_packet.frames:
         for crop in frame.crops:
-            resized_crop = cv2.resize(crop.image, _CROP_SIZE)
+            resized_crop = _letterbox_square(crop.image, _CROP_SIZE[0])
             _, crop_png = cv2.imencode(".png", resized_crop)
             crops.append({"data": base64.b64encode(crop_png.tobytes()).decode(), "media_type": "image/png"})
     return crops
@@ -2326,14 +2348,17 @@ def _encode_batch_crops(edge_packets: list[IdentityPacket]) -> list[dict[str, st
 # 每条都已对着当前代码核过,行号随代码漂移,按符号名找。
 #
 # ① 相机拍摄分辨率:本仓库**完全不参与**,也没有任何配置项表达它。
-# ② 拉流档位:miot/client.py 里 `camera_instance.start_async(enable_reconnect=True,
-#    enable_audio=True)` **没传 qualities**,取 SDK 默认 MIoTCameraVideoQuality.LOW
-#    (枚举只有 LOW=1 / HIGH=3,见 miot 包 types.py)。即恒定拉**子码流**,且当前没有
-#    任何旋钮能改。LOW 对应多少像素由相机固件/机型决定(在 native libmiot_camera 里,
-#    本仓库看不到);离线对照里实测到 720p,那是**观测值不是代码保证**,别当常量用。
+# ② 拉流档位:miot/client.py 的 `camera_instance.start_async(...)` 现在按配置
+#    `perception.engine.input.camera_video_quality`(默认 high)传 qualities
+#    (枚举只有 LOW=1 / HIGH=3,见 miot 包 types.py)。HIGH=主码流、LOW=子码流;
+#    主码流像素由相机固件/机型决定(5 Pro 实测 3840x2160),改配置后需重启后端。
 # ③ 解码:SDK decoder.py 只做 `frame.to_ndarray(format="bgr24")`,不缩放;
-#    perception/collect/ 与 pipeline.py 全程无 resize —— 所以 packet.all_frames 就是
-#    ②的原生尺寸,是全链唯一的"源"。任何消费者都不得原地改它。
+#    但感知入口 camera_adapter._on_decoded_video 会先做数码变焦裁切,再缩放到
+#    `perception.engine.input.digital_zoom_output_short_edge`(默认 0=跟随
+#    video_short_edge),
+#    之后才放进 sync buffer —— 高分辨率主码流不会在缓冲/管线里长期驻留。
+#    因此 packet.all_frames 是**裁切缩放后**的帧,是全链唯一的"源";任何消费者都
+#    不得原地改它。
 # ④ 中途消费者各自缩放,互不影响、也不回写 all_frames:
 #    - 视觉门 gate/visual_gate.py `_preprocess` → 448x448 灰度(只用来算帧差比例)
 #    - 人形检测 tracker/detector.py `preprocess` → 等比缩到 **ONNX 自带的 416x416**
@@ -2344,14 +2369,13 @@ def _encode_batch_crops(edge_packets: list[IdentityPacket]) -> list[dict[str, st
 #      _input_height 后再没人读,真正决定输入尺寸的是模型的 416x416;engine/api.py
 #      还把它当调试信息暴露出去,容易被读成"感知输入分辨率"。
 #    - ReID tracker/human_reid.py `preprocess` → 人体 crop 缩到 ONNX 输入 shape
-#    - 身份 crop 进 omni:本文件 _CROP_SIZE = (512,512)
-# ⑤ omni 推理分辨率 = `video_short_edge`(**本 PR 前后都只有这一个旋钮**):
-#    settings.yaml 默认 512、UI 档位 [360,512,768,1080]、admin API 收 64..2160。
-#    _encode_video_mp4 里 `scale = short_edge / min(h0,w0)` **没有钳到 1.0**,所以
-#    「源短边 < 用户档」时**本 PR 之前就已经在放大**了,只是用了为缩小设计的
-#    INTER_AREA(放大退化成近似最近邻);本 PR 只改了放大时用哪个重采样核。target
-#    还要 //2*2 取偶(h264 yuv420p),故实际编码短边可能比档位低 1-2px。该函数被
-#    fused 全景 / query / legacy / crop **四条路径共用**。
+#    - 身份 crop 进 omni:本文件 _CROP_SIZE = (512,512)，保持比例 + 灰边 letterbox
+# ⑤ omni 推理分辨率 = 目标框 `2*video_short_edge × video_short_edge`
+#    (默认 512 → 1024×512):settings.yaml 默认 512、UI 档位 [360,512,768,1080]、
+#    admin API 收 64..2160。输出按宽高比缩放进框,至少一条边贴住框、且不超过框。
+#    上游 `digital_zoom_output_short_edge` 默认 0=跟随本值,让送入的帧已经对齐,
+#    这里通常无重采样;若上游显式不同则缩放到目标框。该函数被 fused 全景 / query /
+#    legacy / crop **四条路径共用**。
 # ⑥ crop 分辨率(本 PR 新增):等比放大/缩小到**逐轴贴住「同档全景画面」**,即⑤那条
 #    _encode_target_wh(原生帧, video_short_edge) 算出的网格,不另设预算(见
 #    _maybe_encode_adaptive)。两条性质(与录制内容、与档位都无关)刻画了它:
@@ -2361,7 +2385,7 @@ def _encode_batch_crops(edge_packets: list[IdentityPacket]) -> list[dict[str, st
 #      密度不低于同档全景 —— 取整后极扁区域会亏几个百分点,量级见 _maybe_encode_adaptive。
 #    它**可以 > 区域原生短边**(即放大);档位高于源短边时甚至可以 > 原生帧 ——
 #    因为⑤的全景本身就在放大,上限是跟那个放大后的画面比,不是跟原生帧比。
-#    而同附的参考帧走 _resize_short_edge、是**钳死只缩不放**的 —— 720p 源 + 1080 档、
+#    而同附的参考帧走 _resize_target_box、是**钳死只缩不放**的 —— 720p 源 + 1080 档、
 #    区域与帧等比时 crop 视频编到 1920x1080,参考帧仍停在原生 720,两者口径不一致
 #    (有意:参考帧只补裁切丢掉的全局视野、不承载坐标定位。不跟着放大是**成本**考量、
 #     不是"放大无用"—— 按⑦的机制,放大它同样会抬高它分到的 token,但那份 token 花在
@@ -2385,13 +2409,16 @@ def _effective_panorama_short_edge() -> int:
     return _VIDEO_SHORT_EDGE if se <= 0 else se
 
 
-def _resize_short_edge(frame: NDArray[np.uint8], short_edge: int) -> NDArray[np.uint8]:
-    """等比缩放到目标短边(只缩不放)。"""
+def _resize_target_box(
+    frame: NDArray[np.uint8], short_edge: int
+) -> NDArray[np.uint8]:
+    """等比缩小使画面不超过 2*short_edge × short_edge(只缩不放)。"""
     h, w = frame.shape[:2]
-    m = min(h, w)
-    if m == 0 or m <= short_edge:
+    if h <= 0 or w <= 0:
         return frame
-    scale = short_edge / m
+    scale = min(1.0, (short_edge * 2) / w, short_edge / h)
+    if scale >= 1.0:
+        return frame
     return cv2.resize(
         frame, (max(1, int(w * scale)), max(1, int(h * scale))),
         interpolation=cv2.INTER_AREA,
@@ -2402,13 +2429,13 @@ def _resize_short_edge(frame: NDArray[np.uint8], short_edge: int) -> NDArray[np.
 class _AdaptiveResult:
     video_b64: str
     media_info: "LocalMediaInfo | None"
-    ref_image_jpeg: bytes  # 全景末帧 JPEG(短边=用户分辨率档),作场景上下文参考(帧序见下方注释)
+    ref_image_jpeg: bytes  # 全景末帧 JPEG(不超过目标框),作场景上下文参考(帧序见下方注释)
     # crop 区域(全景像素 xyxy)与全景帧尺寸 (w, h) —— 供 prompt 层把名册 bbox 从全景
     # [0,1000] 换算进 crop 坐标系(remap_bbox_norm_to_crop),否则坐标与画面错配。
     region: tuple[int, int, int, int]
     frame_size: tuple[int, int]
     prepared_frames: PreparedVisualFrames
-    crop_short_edge: int
+    crop_short_edge: int  # 目标短边
 
 
 def _maybe_encode_adaptive(
@@ -2457,7 +2484,7 @@ def _maybe_encode_adaptive(
 
     **别在别处复制这份清单的子集** —— 要引用请指回本处,子集会让读者以为列全了。
     crop 视频与参考帧都跟随用户分辨率档,与「裁不裁」正交:crop 视频逐轴贴住同档全景画面
-    (含放大),参考帧走 _resize_short_edge 只缩不放 —— 口径差异见上方「全链分辨率」⑥。
+    (含放大),参考帧走 _resize_target_box 只缩不放 —— 口径差异见上方「全链分辨率」⑥。
     all_frames 只读不改。
 
     ``per_camera_enabled`` 是**机位级**闸,由调用方从 ``OmniContext.per_camera_crop_enabled``
@@ -2585,8 +2612,15 @@ def _maybe_encode_adaptive(
         # 两轴必须各夹一次、不能只夹一轴:帧 1920x1080、区域 360w x 720h、1080 档下只夹宽会
         # 编出 1920x3840(高是画面高的 3.6 倍),逐轴取 min 后回压到 540x1080。
         pano_w, pano_h = _encode_target_wh(fw, fh, pano_se)
+        # 目标短边：crop 按短边缩放到 cse，scale = cse / min(cw, ch)。
         cm = min(ch, cw)
         cse = max(1, min(cm * pano_w // cw, cm * pano_h // ch))
+        # _encode_target_wh 现在把参数当“目标框高度”解释；crop 的 cse 是短边
+        # 标量，必须换算成显式 target_wh 再传给 canonical 帧准备，否则竖长/
+        # 扁长区域会被缩到远小于全景画面。
+        crop_scale = cse / max(1, cm)
+        crop_w = max(1, int(cw * crop_scale)) // 2 * 2
+        crop_h = max(1, int(ch * crop_scale)) // 2 * 2
         audio = (
             ep.audio_clip
             if _packet_audio_included(ep)
@@ -2599,6 +2633,7 @@ def _maybe_encode_adaptive(
             cropped,
             fps=ep.frame_info.fps,
             short_edge=cse,
+            target_wh=(crop_w, crop_h),
             duration_s=_window_duration_s(ep.frame_info),
         )
         if prepared is None:
@@ -2618,7 +2653,7 @@ def _maybe_encode_adaptive(
         # 注:它**不**是 bbox 的坐标基准 —— bbox 已由 remap_bbox_norm_to_crop 换算进 crop
         # 坐标系、直接锚视频(见 build_fused_payload 的 bbox_remap)。
         # 短边跟用户分辨率档(不是硬编码 512):档位升高时全局场景上下文也该更清楚。
-        ref_jpeg = encode_jpeg_bytes(_resize_short_edge(frames[-1], pano_se))
+        ref_jpeg = encode_jpeg_bytes(_resize_target_box(frames[-1], pano_se))
         if not ref_jpeg or len(ref_jpeg) < _MIN_JPEG_BYTES:
             logger.info("event=adaptive_crop_fallback reason=jpeg_too_short region=%s", region)
             return None

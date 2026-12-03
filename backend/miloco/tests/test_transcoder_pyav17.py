@@ -20,7 +20,7 @@ from __future__ import annotations
 import asyncio
 
 import numpy as np
-from miloco.miot.transcoder import H264LiveEncoder
+from miloco.miot.transcoder import H264LiveEncoder, fit_live_dimensions
 
 
 def _bgr(w: int = 320, h: int = 240) -> np.ndarray:
@@ -99,3 +99,16 @@ def test_open_encoder_pins_libx264_thread_count():
         await enc.close()
 
     asyncio.run(go())
+
+
+def test_fit_live_dimensions_caps_at_1080p():
+    assert fit_live_dimensions(3840, 2160) == (1920, 1080)
+    assert fit_live_dimensions(2560, 1440) == (1920, 1080)
+    assert fit_live_dimensions(1920, 1080) == (1920, 1080)
+    assert fit_live_dimensions(1280, 720) == (1280, 720)
+    w, h = fit_live_dimensions(1080, 1920)
+    assert w <= 1920 and h <= 1080
+    assert w % 2 == 0 and h % 2 == 0
+    w, h = fit_live_dimensions(4096, 2160)
+    assert w <= 1920 and h <= 1080
+    assert w % 2 == 0 and h % 2 == 0

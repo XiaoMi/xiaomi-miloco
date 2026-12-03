@@ -177,7 +177,7 @@ _SCHEMA_PATHS: dict[str, tuple[type, Any, str]] = {
     "perception.engine.input.video_short_edge": (
         int,
         512,
-        "视频编码短边像素（保持宽高比缩放），重启生效",
+        "目标框高度；宽度=2×高度（512 → 1024×512），保持宽高比；变焦入口默认跟随，重启生效",
     ),
     "perception.engine.input.omni_fps": (
         int,
@@ -193,6 +193,41 @@ _SCHEMA_PATHS: dict[str, tuple[type, Any, str]] = {
         str,
         "video",
         "Omni 视觉输入模式（video=视频，image=图片）",
+    ),
+    "perception.engine.input.camera_video_quality": (
+        str,
+        "high",
+        "摄像头拉流画质（low/high）；high 取主码流以保留变焦细节，重启生效",
+    ),
+    "perception.engine.input.digital_zoom": (
+        float,
+        1.0,
+        "感知数码变焦倍数（1.0=不裁切，1.0-16.0）；在感知入口裁切后缩到短边再进入管线，重启生效",
+    ),
+    "perception.engine.input.digital_zoom_x": (
+        float,
+        0.5,
+        "变焦中心 X（0-1 归一化，0.5=画面中心），重启生效",
+    ),
+    "perception.engine.input.digital_zoom_y": (
+        float,
+        0.5,
+        "变焦中心 Y（0-1 归一化，0.5=画面中心），重启生效",
+    ),
+    "perception.engine.input.digital_zoom_output_short_edge": (
+        int,
+        0,
+        "裁切后送入感知管线的目标框高度（宽度=2×高度）；0=跟随 video_short_edge（512 → 1024×512，推荐），>0 独立指定，重启生效",
+    ),
+    "perception.engine.input.digital_zoom_rect": (
+        str,
+        "",
+        "归一化框选 \"x,y,w,h\"（0-1，相对整帧）；非空时优先于 digital_zoom，支持任意宽高比，重启生效",
+    ),
+    "perception.engine.input.digital_zoom_rects": (
+        dict,
+        {},
+        "按摄像头 DID 的独立框选 JSON（{\"<did>\": \"x,y,w,h\"}）；命中优先于全局值，空串=该机位不裁切，重启生效",
     ),
     # 本表这两个是 Smart Crop 的**全局**闸，相与后仍只是必要条件——还要该机位自己的
     # per-camera 闸也开（`miloco-cli scope camera crop-on/crop-off` 逐路配，默认开），
@@ -449,6 +484,34 @@ def _validate_gateway(path: str, item: str) -> str:
     return item
 
 
+def _validate_zoom_rect_text(raw: str) -> str:
+    """校验归一化 ``"x,y,w,h"``；空串表示不裁切，原样返回。"""
+    text = raw.strip()
+    if not text:
+        return ""
+    parts = [p.strip() for p in text.split(",")]
+    if len(parts) != 4:
+        raise ValueError(
+            f"需要 \"x,y,w,h\" 四个逗号分隔值，收到 {raw!r}"
+        )
+    try:
+        rx, ry, rw, rh = (float(p) for p in parts)
+    except ValueError as exc:
+        raise ValueError(f"含非数字，收到 {raw!r}") from exc
+    if not (
+        0.0 <= rx <= 1.0
+        and 0.0 <= ry <= 1.0
+        and 0.0 < rw <= 1.0
+        and 0.0 < rh <= 1.0
+        and rx + rw <= 1.0001
+        and ry + rh <= 1.0001
+    ):
+        raise ValueError(
+            f"需满足 0<=x,y<=1、0<w,h<=1 且 x+w<=1、y+h<=1，收到 {raw!r}"
+        )
+    return text
+
+
 def _coerce(path: str, raw: str) -> Any:
     """根据 schema 类型把字符串 CLI 输入转成目标类型。"""
     if path not in _SCHEMA_PATHS:
@@ -465,14 +528,31 @@ def _coerce(path: str, raw: str) -> Any:
         raise ValueError(f"{path} 需要 bool 值，收到 {raw!r}")
     if pytype is int:
         try:
-            return int(raw)
+            value = int(raw)
         except ValueError as exc:
             raise ValueError(f"{path} 需要整数，收到 {raw!r}") from exc
+        if path == (
+            "perception.engine.input.digital_zoom_output_short_edge"
+        ) and value != 0 and not (64 <= value <= 4096):
+            raise ValueError(
+                f"{path} 需为 0（跟随 video_short_edge）或在 64-4096 之间，收到 {raw!r}"
+            )
+        return value
     if pytype is float:
         try:
-            return float(raw)
+            value = float(raw)
         except ValueError as exc:
             raise ValueError(f"{path} 需要浮点数，收到 {raw!r}") from exc
+        if path == "perception.engine.input.digital_zoom" and not (
+            1.0 <= value <= 16.0
+        ):
+            raise ValueError(f"{path} 需在 1.0-16.0 之间，收到 {raw!r}")
+        if path in (
+            "perception.engine.input.digital_zoom_x",
+            "perception.engine.input.digital_zoom_y",
+        ) and not (0.0 <= value <= 1.0):
+            raise ValueError(f"{path} 需在 0.0-1.0 之间，收到 {raw!r}")
+        return value
     if pytype is list:
         # CLI 只能递字符串，故约定逗号分隔；同时容忍 JSON 数组，方便脚本直接透传。
         # 留空 = 清空该项（回到"仅靠自动发现"语义），不是写入 [""]。
@@ -493,6 +573,26 @@ def _coerce(path: str, raw: str) -> Any:
         if path == "miot.central_hub_gateways":
             items = [_validate_gateway(path, x) for x in items]
         return items
+    if pytype is dict:
+        text = raw.strip()
+        if not text:
+            return {}
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"{path} 的 JSON 对象解析失败：{raw!r}") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError(f"{path} 需要 JSON 对象，收到 {raw!r}")
+        out: dict[str, str] = {}
+        for did, rect in parsed.items():
+            key = str(did).strip()
+            if not key:
+                raise ValueError(f"{path} 的摄像头 DID 不能为空")
+            try:
+                out[key] = _validate_zoom_rect_text(str(rect))
+            except ValueError as exc:
+                raise ValueError(f"{path}[{key!r}] {exc}") from exc
+        return out
     # timezone 额外做 IANA 名校验（与 backend settings 的 field_validator 对齐），
     # 拦住 "Beijing" / "+08:00" 这类会让 backend 启动期 ValidationError 的脏值。
     if path == "timezone" and raw:
@@ -519,6 +619,18 @@ def _coerce(path: str, raw: str) -> Any:
                 f"{path} 仅支持 video / image，收到 {raw!r}"
             )
         return norm
+    if path == "perception.engine.input.camera_video_quality":
+        norm = raw.strip().lower()
+        if norm not in ("low", "high"):
+            raise ValueError(
+                f"{path} 仅支持 low / high，收到 {raw!r}"
+            )
+        return norm
+    if path == "perception.engine.input.digital_zoom_rect":
+        try:
+            return _validate_zoom_rect_text(raw)
+        except ValueError as exc:
+            raise ValueError(f"{path} {exc}") from exc
     # min_suggestion_urgency 与 backend PerceptionSettings 的 Literal 对齐——CLI 先兜住,
     # 让脏值在写盘前就报错,不必等 backend 启动 ValidationError。
     if path == "perception.min_suggestion_urgency":
