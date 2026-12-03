@@ -12,7 +12,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
-from miloco.miot.router import build_state_dump, build_state_stats
+from miloco.miot.router import build_device_states, build_state_dump, build_state_stats
 from miloco.rule.iot_source import IotSource
 from miloco.rule.router import build_iot_diagnostics
 from miloco.state import StateStore
@@ -55,6 +55,34 @@ def test_dump_does_not_claim_truncation_when_it_fits():
 
     assert data["truncated"] is False
     assert len(data["lines"]) == lines
+
+
+def test_device_states_aggregate_props_and_online():
+    """设备页一次取全：属性值、在线标志、最后上报时间都在同一份快照里。"""
+    store = StateStore()
+    store.set("iot/device/d1/prop/2.1", True, source="iot_push")
+    store.set("iot/device/d1/prop/2.5", 26, source="iot_push")
+    store.set("iot/device/d1/status/online", True, source="iot_refresh")
+
+    data = build_device_states(store)
+
+    assert set(data["devices"]) == {"d1"}
+    d1 = data["devices"]["d1"]
+    assert d1["online"] is True
+    assert d1["props"] == {"2.1": True, "2.5": 26}
+    assert d1["reported_at_ms"] > 0
+
+
+def test_device_states_allow_missing_online_flag():
+    """只有属性、没有 online 叶子的设备也要导出；online 用 None 表达未知。"""
+    store = StateStore()
+    store.set("iot/device/d1/prop/2.1", False, source="iot_align")
+
+    assert build_device_states(store)["devices"]["d1"]["online"] is None
+
+
+def test_device_states_empty_store_gives_empty_map():
+    assert build_device_states(StateStore()) == {"devices": {}}
 
 
 def test_iot_diagnostics_without_a_source_says_it_is_not_running():

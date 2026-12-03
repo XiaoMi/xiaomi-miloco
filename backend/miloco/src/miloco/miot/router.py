@@ -40,6 +40,7 @@ from miloco.miot.ws import (
     miot_video_stream_manager,
 )
 from miloco.schema.common_schema import NormalResponse
+from miloco.state import Entry
 from miloco.utils.common import escape_for_js_string, safe_log
 from miloco.utils.logger import cam_tag as _cam_tag
 
@@ -384,6 +385,63 @@ def build_state_dump(store, pattern: str, limit: int) -> dict:
     }
 
 
+def _device_subtree(snapshot: dict) -> dict:
+    """snapshot 保留从根开始的完整路径，这里剥到 ``device/<did>`` 那一层。"""
+    iot = snapshot.get("iot")
+    if not isinstance(iot, dict):
+        return {}
+    device = iot.get("device")
+    return device if isinstance(device, dict) else {}
+
+
+def build_device_states(store) -> dict:
+    """按 did 聚合状态容器里的属性快照，供设备页一次取全。
+
+    路径口径与 iot 规则源一致：``iot/device/<did>/prop/<iid>`` 是属性值，
+    ``iot/device/<did>/status/online`` 是在线标志。属性名保留容器里的原始 iid
+    （形如 ``2.1``），前缀 ``prop.`` 由展示层补 —— 容器是事实来源，不在导出时改口径。
+
+    不访问米家云：数据来自启动对齐与属性推送。容器里没有的设备不会出现在结果里，
+    调用方按在线态兜底。``reported_at_ms`` 取该设备所有叶子最后一次上报时间的最大值，
+    给展示层判断数据是否过期用。
+    """
+    props = _device_subtree(store.snapshot("iot/device/*/prop/**", with_meta=True))
+    try:
+        online = _device_subtree(
+            store.snapshot("iot/device/*/status/online", with_meta=True)
+        )
+    except ValueError:
+        # 整条 pattern 只命中中间节点时 snapshot 会抛；这里只是少一个可选字段。
+        online = {}
+
+    devices: dict[str, dict] = {}
+    for did in sorted(set(props) | set(online)):
+        raw_props = (props.get(did) or {}).get("prop") or {}
+        values: dict[str, object] = {}
+        reported_at = 0
+        if isinstance(raw_props, dict):
+            for iid, entry in raw_props.items():
+                if not isinstance(entry, Entry):
+                    continue
+                values[iid] = entry.value
+                reported_at = max(reported_at, entry.last_reported)
+
+        online_entry = ((online.get(did) or {}).get("status") or {}).get("online")
+        online_value: bool | None = None
+        if isinstance(online_entry, Entry):
+            online_value = bool(online_entry.value)
+            reported_at = max(reported_at, online_entry.last_reported)
+
+        if not values and online_value is None:
+            continue
+        devices[did] = {
+            "online": online_value,
+            "props": values,
+            "reported_at_ms": reported_at or None,
+        }
+    return {"devices": devices}
+
+
 @router.get(
     path="/state/stats",
     summary="State container and push counters",
@@ -420,6 +478,23 @@ async def get_state_dump(
         # 本模块的 HTTPException 是 miloco 自己那个 (message, status_code)，
         # 不是 FastAPI 的 (status_code, detail) —— 传错会 TypeError 变 500。
         raise BadRequestException(str(e)) from e
+    return NormalResponse(code=0, message="ok", data=data)
+
+
+@router.get(
+    path="/state/devices",
+    summary="Bulk device property snapshot from the state container",
+    response_model=NormalResponse,
+)
+async def get_state_devices(current_user: str = Depends(verify_token)):
+    """一次返回所有设备的属性当前值与在线标志。
+
+    替代设备页逐台请求 ``/devices/{did}/status``（131 台设备会打出 131 个云端请求，
+    并发 6、单次 2.5s，既慢又可能触发 MiOT -704 限频）。本端点只读内存容器，不访问
+    米家云。
+    """
+    logger.info("State devices API called, user=%s", safe_log(current_user))
+    data = build_device_states(manager.state_store)
     return NormalResponse(code=0, message="ok", data=data)
 
 
