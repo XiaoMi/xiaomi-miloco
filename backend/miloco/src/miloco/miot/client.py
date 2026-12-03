@@ -25,6 +25,7 @@ from miot.types import (
     MIoTActionParam,
     MIoTCameraInfo,
     MIoTCameraStatus,
+    MIoTCameraVideoQuality,
     MIoTDeviceBindEvent,
     MIoTDeviceInfo,
     MIoTDeviceStateEvent,
@@ -1001,12 +1002,16 @@ class MiotProxy:
         camera_id: str,
         channel: int,
         callback: Callable[[str, VideoFrame, int, int], Coroutine],
+        *,
+        full_rate: bool = False,
     ) -> int:
         if camera_id not in self._camera_img_managers:
             logger.warning("Camera %s not found in managers", camera_id)
             return -1
         instance = self._camera_img_managers[camera_id]
-        reg_id = await instance.register_decode_video_frame_stream(callback, channel)
+        reg_id = await instance.register_decode_video_frame_stream(
+            callback, channel, full_rate=full_rate
+        )
         logger.info(
             "Started decode video frame stream, camera_id: %s, channel: %s, reg_id: %d",
             camera_id,
@@ -1080,7 +1085,39 @@ class MiotProxy:
         # start_async 起 native PPCS 会话+解码;只对通过 refresh gate 的相机调用。
         camera_instance = await self._get_camera_instance(camera_info)
         if camera_instance is not None:
-            await camera_instance.start_async(enable_reconnect=True, enable_audio=True)
+            input_cfg = (get_settings().perception.engine or {}).get("input", {}) or {}
+            quality_name = (
+                str(input_cfg.get("camera_video_quality", "high")).strip().lower()
+            )
+            qualities = (
+                MIoTCameraVideoQuality.HIGH
+                if quality_name == "high"
+                else MIoTCameraVideoQuality.LOW
+            )
+            # The perception pipeline downsamples to `fps` anyway; converting
+            # every 4K frame to BGR at the source rate is pure waste. Throttle
+            # the decoded-BGR callback to the same fps while only perception is
+            # subscribed. 直播/录像注册时传 full_rate=True，decoder 会临时把
+            # interval 切到 0；感知回调自己再按 fps 抽帧，互不影响。
+            try:
+                decode_fps = int(input_cfg.get("fps", 3))
+            except (TypeError, ValueError):
+                decode_fps = 3
+            decode_interval_ms = (
+                max(0, int(round(1000 / decode_fps))) if decode_fps > 0 else 0
+            )
+            logger.info(
+                "camera %s decode BGR frames at %s fps (interval=%dms)",
+                camera_info.did,
+                decode_fps if decode_fps > 0 else "unlimited",
+                decode_interval_ms,
+            )
+            await camera_instance.start_async(
+                enable_reconnect=True,
+                enable_audio=True,
+                qualities=qualities,
+                decode_frame_interval_ms=decode_interval_ms,
+            )
             camera_img_manager = CameraVisionHandler(
                 camera_info,
                 camera_instance,

@@ -10,13 +10,14 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 import av
+import cv2
 from fastapi import WebSocket
 from fastapi.websockets import WebSocketState
 from miot.tuning import ENCODE_THREADS
 from miot.types import MIoTCameraCodec
 
 from miloco.manager import get_manager
-from miloco.miot.transcoder import H264LiveEncoder
+from miloco.miot.transcoder import H264LiveEncoder, fit_live_dimensions
 from miloco.utils.common import safe_log
 from miloco.utils.logger import cam_tag
 
@@ -816,6 +817,8 @@ class MIoTVideoStreamManager:
         Receives BGR ndarrays from the SDK's PyAV decoder (shared with
         perception via multi_reg). Encodes each frame through the per-camera
         :class:`H264LiveEncoder` and broadcasts the resulting Annex-B packets.
+        Live/recording frames are capped at 1080p; perception still sees the
+        full-resolution main-stream frames through its own registration.
         """
         camera_tag = f"{did}.{channel}"
         # ``_camera_connect_map`` may be empty when only NAL recorders are
@@ -825,6 +828,16 @@ class MIoTVideoStreamManager:
         if not self._has_subscribers(camera_tag):
             logger.error("No subscribers, %s", cam_tag(did, channel))
             return
+        # Web display is 1080p: cap both the recorder and live encoder here.
+        # The main stream may be 4K; full-rate 4K transcoding is CPU-bound on
+        # small hosts and single-flight would drop frames. Perception uses a
+        # separate callback and is unaffected.
+        src_h, src_w = int(bgr.shape[0]), int(bgr.shape[1])
+        live_w, live_h = fit_live_dimensions(src_w, src_h)
+        if (live_w, live_h) != (src_w, src_h):
+            bgr = cv2.resize(
+                bgr, (live_w, live_h), interpolation=cv2.INTER_AREA
+            )
 
         # Fan-out the raw BGR frame to any attached clip recorders BEFORE
         # the H.264 encode path. Recorders run an independent libx264 in

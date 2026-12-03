@@ -2,7 +2,7 @@
   "settings": {
     "title": "Settings",
     "videoShortEdge": "Resolution",
-    "videoShortEdgeHint": "Short edge pixels, keeps aspect ratio",
+    "videoShortEdgeHint": "Target box 2×height × height (512 → 1024×512), keeps aspect ratio; zoom ingest follows this by default",
     "smartCrop": "Smart Crop Enhance",
     "smartCropHint": "Crops the active area of the frame before recognition, so people and objects look sharper at the same resolution; a full-view reference frame is sent along. Falls back to the whole frame when no active area is found.",
     "smartCropUnavailable": "Not enabled on the server yet; not configurable for now.",

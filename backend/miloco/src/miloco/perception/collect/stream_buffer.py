@@ -179,6 +179,12 @@ class MultiTrackSyncBuffer:
             if all_tracks_present or settled:
                 self._mark_ready(wkey)
 
+    @property
+    def window_ms(self) -> int:
+        """Configured window duration in milliseconds (used by callers to cap
+        their own per-frame throttles so a window still gets enough frames)."""
+        return self._window_ms
+
     # ---- Write ----
 
     def put(self, track: str, data: T, stream_ts: int, wall_ms: int) -> None:
