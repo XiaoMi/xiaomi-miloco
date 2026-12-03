@@ -566,6 +566,16 @@ class MiotProxy:
         """
         return self._oauth_info is not None and not self._auth_health.is_degraded
 
+    def voice_allowed_camera_dids(self) -> set[str]:
+        """当前开启「拾音」的物理相机 did 集合（KV allow-list；失败按空集）。
+
+        给感知侧 sync buffer 判断窗口 ready 时**是否必须等音频轨道**用。
+        拾音开关改动后下一窗即生效，无需重连/重启。
+        """
+        from miloco.miot.filter import voice_allowed_camera_dids
+
+        return voice_allowed_camera_dids(self._kv_repo)
+
     #: 上一轮刷新结果未知，下一次检查要跳过临期早退、立刻验一次。类级默认值是
     #: 有意的：绕过 ``__init__`` 造实例的路径（测试）同样取得到它。
     _verify_token_on_start: bool = False
