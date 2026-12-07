@@ -94,9 +94,19 @@ class TaskUpdateRequest(BaseModel):
     _check_expiry = field_validator("expires_at")(_validated_iso)
 
 
+# 每个静态动作槽自己的执行方式。sequential = 按配置顺序一条一条下发（旧行为，
+# 默认）；parallel_by_device = 同一设备的动作仍按配置顺序串行，不同设备之间并发。
+# 槽里只要有一处 scene，整槽回退 sequential：场景影响面跨设备且无法事先枚举，
+# 和设备动作并发会让「先开灯、再触发电影场景」这类顺序静默失效。
+ActionExecutionMode = Literal["sequential", "parallel_by_device"]
+
+
 class TaskBoundaryActions(BaseModel):
     """task 的边界动作槽。``*_actions`` 走设备直控, ``*_desc`` 走 Agent。"""
 
+    on_enter_execution_mode: ActionExecutionMode = "sequential"
+    on_exit_execution_mode: ActionExecutionMode = "sequential"
+    on_target_execution_mode: ActionExecutionMode = "sequential"
     on_enter_actions: list[dict[str, Any]] = Field(default_factory=list)
     on_enter_desc: str | None = None
     on_exit_actions: list[dict[str, Any]] = Field(default_factory=list)
@@ -108,10 +118,15 @@ class TaskBoundaryActions(BaseModel):
 class TaskActionsUpdateRequest(BaseModel):
     """``PATCH /tasks/{task_id}/actions`` 入参。
 
-    partial 语义: 只有出现在请求体里的槽才会被改, 显式传 ``null`` 表示清空该槽。
+    partial 语义: 只有出现在请求体里的字段才会被改, 显式传 ``null`` 表示清空该槽。
     "没传"和"传了 null"靠 ``model_fields_set`` 区分, 不能用默认值判断。
+    三个 ``*_execution_mode`` 是 NOT NULL 的枚举, 不接受 null —— 恢复顺序请显式
+    传 ``sequential``。
     """
 
+    on_enter_execution_mode: ActionExecutionMode | None = None
+    on_exit_execution_mode: ActionExecutionMode | None = None
+    on_target_execution_mode: ActionExecutionMode | None = None
     on_enter_actions: list[dict[str, Any]] | None = None
     on_enter_desc: str | None = None
     on_exit_actions: list[dict[str, Any]] | None = None
@@ -124,6 +139,12 @@ class RuleBrief(BaseModel):
     """`task get` / `task list` 中的实时 rule 摘要。"""
 
     rule_id: str
+    # 规则名，形如 ``[task_id] 短名``。感知 prompt 的「# 待判断规则」段用的就是它，
+    # 规则日志也按它落库 —— 住户界面上要能看到「模型实际看到的是哪一句」。
+    name: str = ""
+    # 停用的 rule 不进运行期拓扑、也不进感知 prompt；界面据此判断能不能把它画成
+    # 生效中的触发条件 / 前提，否则会对着一条不再拦人的闸门写「未满足时不进入」。
+    enabled: bool = True
     query: str
     # 取值同 RuleDirection, 但 milestone 已被 _to_full_view 滤掉。mode 表达不了
     # exit 与 guard (两者存的 mode 都是 event), 不带这个字段就分不出一条 rule 是把
