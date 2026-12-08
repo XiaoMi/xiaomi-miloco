@@ -9,6 +9,14 @@ logger = logging.getLogger(name=__name__)
 # 防 hot reload / 测试反复调 get_uvicorn_config 时 warn 洪水(住户日志被刷屏)。
 _WARNED_DEPRECATIONS: set[tuple[str, str]] = set()
 
+# SIGTERM 后等"在途请求"的上限。uvicorn 默认 None = 无限等:只要有一条 SSE /
+# 长请求不结束,就永远走不到 lifespan shutdown,感知管线不被取消,进程带着相机
+# 解码继续跑(launchd 只收启动器,重启后 python 变成 ppid=1 的孤儿)。
+# 正常关停 1~3s,不会触发;超时后 uvicorn 取消残留 task 并继续 lifespan shutdown。
+# 不要调大:bootout 后新实例已经起来,旧实例多活一秒就多抢一秒摄像头;真卡在
+# lifespan 里还有 CLI 重启后的残留回收兜底(见 cli service.py::_reap_stale_backends)。
+_GRACEFUL_SHUTDOWN_TIMEOUT_S = 10
+
 
 def get_uvicorn_log_config(
     enable_console_logging: bool | None = None,
@@ -121,4 +129,6 @@ def get_uvicorn_config():
         "port": server.port,
         "log_level": server.log_level,
         "log_config": None,
+        # 有界关停,理由见 _GRACEFUL_SHUTDOWN_TIMEOUT_S。
+        "timeout_graceful_shutdown": _GRACEFUL_SHUTDOWN_TIMEOUT_S,
     }

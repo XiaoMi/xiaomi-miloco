@@ -73,6 +73,10 @@ def _kill_now(pid: int) -> None:
         os.kill(pid, signal.SIGKILL)
     except ProcessLookupError:
         pass  # 进程已经没了 = 目的已达成
+    except PermissionError:
+        # 不是本用户/本实例的进程。调用方已按 uid 过滤，这里只是防御：
+        # 清理是 best-effort，不该让一个无权处理的 PID 中断整段流程。
+        pass
 
 
 def _is_port_in_use(base_url: str) -> bool:
@@ -136,8 +140,8 @@ def _find_pid_by_port_ss(port: int) -> int | None:
 _MILOCO_BACKEND_RE = re.compile(r"-m\s+miloco\.main\b")
 
 
-def _scan_ps(match) -> list[int]:
-    """按命令行谓词扫一遍进程表，返回命中的 PID。
+def _scan_ps_entries() -> list[tuple[int, int, int, str]]:
+    """扫一遍进程表，返回 ``(pid, ppid, uid, command)``。
 
     ``-ww``：macOS 的 BSD ps 在 stdout 不是 tty（``capture_output=True`` 就是管道）
     时把 command 截断到 80 列，只有 ``-ww`` 解除 —— 而本项目默认安装路径下
@@ -146,22 +150,38 @@ def _scan_ps(match) -> list[int]:
     """
     try:
         result = subprocess.run(
-            ["ps", "-ww", "-axo", "pid=,command="],
+            ["ps", "-ww", "-axo", "pid=,ppid=,uid=,command="],
             capture_output=True,
             text=True,
             timeout=5,
         )
     except Exception:
         return []
-    pids: list[int] = []
+    entries: list[tuple[int, int, int, str]] = []
     for line in result.stdout.splitlines():
-        pid_str, _, cmd = line.strip().partition(" ")
-        if match(cmd):
-            try:
-                pids.append(int(pid_str))
-            except ValueError:
-                pass  # ps 首列不是数字的行直接跳过（表头 / 异常输出）
-    return pids
+        parts = line.strip().split(None, 3)
+        if len(parts) < 4:
+            continue  # 表头 / 异常输出
+        try:
+            entries.append((int(parts[0]), int(parts[1]), int(parts[2]), parts[3]))
+        except ValueError:
+            # 前 N 列不是数字(表头 / 被信号打断的半行):跳过这一行,继续扫。
+            continue
+    return entries
+
+
+def _scan_ps(match) -> list[int]:
+    """按命令行谓词扫一遍进程表，返回**本用户**命中的 PID。
+
+    只返回同 uid 的进程：本 CLI 只能给同 uid 进程发信号，别的用户的同名
+    进程也不归本实例管（另一个用户的独立部署）。
+    """
+    uid = os.getuid()
+    return [
+        pid
+        for pid, _ppid, entry_uid, cmd in _scan_ps_entries()
+        if entry_uid == uid and match(cmd)
+    ]
 
 
 def _find_supervisord_pids() -> list[int]:
@@ -176,6 +196,10 @@ def _terminate(pid: int, grace: float = 6.0) -> None:
         os.kill(pid, signal.SIGTERM)
     except ProcessLookupError:
         return
+    except PermissionError:
+        # 同 _kill_now：无权处理的进程不归本实例，跳过而不是让 start/restart
+        # 在「新实例已健康」之后以 traceback 失败。
+        return
     deadline = time.time() + grace
     while time.time() < deadline:
         time.sleep(0.2)
@@ -185,6 +209,8 @@ def _terminate(pid: int, grace: float = 6.0) -> None:
         os.kill(pid, signal.SIGKILL)
     except ProcessLookupError:
         pass  # 进程已经没了 = 目的已达成
+    except PermissionError:
+        pass  # 同上:无权处理,跳过
 
 
 def _process_uptime_seconds(pid: int) -> int | None:
@@ -447,26 +473,103 @@ def _supervisorctl(*args: str, timeout: float = 8.0) -> subprocess.CompletedProc
         )
 
 
+def _read_proc_env_linux(pid: int) -> dict[str, str] | None:
+    """Linux: /proc/<pid>/environ（NUL 分隔）。读不到返回 None。"""
+    try:
+        raw = Path(f"/proc/{pid}/environ").read_bytes()
+    except OSError:
+        return None
+    env: dict[str, str] = {}
+    for item in raw.split(b"\0"):
+        key, sep, value = item.partition(b"=")
+        if sep:
+            env[key.decode("utf-8", "surrogateescape")] = value.decode(
+                "utf-8", "surrogateescape"
+            )
+    return env
+
+
+def _read_ps_env_macos(pid: int) -> str | None:
+    """macOS: ps eww 的原始输出（命令行 + 环境）。读不到返回 None。"""
+    try:
+        out = subprocess.run(
+            ["ps", "eww", "-p", str(pid), "-o", "command="],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except Exception:
+        return None
+    return out.stdout
+
+
+def _ps_env_matches_home(raw: str, expected: str) -> bool:
+    """ps eww 输出里是否有精确的 ``MILOCO_HOME=<expected>``。
+
+    环境项以空白分隔，home 路径本身可能含空格，所以不能先切出
+    ``MILOCO_HOME=\\S+`` 再比：用「精确值 + 下一个 KEY= / 结尾」做边界匹配。
+    """
+    pattern = (
+        re.escape(f"MILOCO_HOME={expected}")
+        + r"(?=(?:\s+[A-Za-z_][A-Za-z0-9_]*=)|\s*$)"
+    )
+    return re.search(pattern, raw, re.MULTILINE) is not None
+
+
+def _same_miloco_home(pid: int) -> bool:
+    """进程的 MILOCO_HOME 是否就是本 CLI 管的那个 home。
+
+    读不到环境时返回 False（无法证明 → 不杀）：误杀另一套实例的代价远大于漏收。
+    Linux 读 /proc/<pid>/environ；macOS 没有 /proc，退回 ps eww（见
+    _ps_env_matches_home，支持 home 路径含空格）。
+    """
+    expected = str(miloco_home())
+    if sys.platform.startswith("linux"):
+        env = _read_proc_env_linux(pid)
+        return env is not None and env.get("MILOCO_HOME") == expected
+    raw = _read_ps_env_macos(pid)
+    return bool(raw) and _ps_env_matches_home(raw, expected)
+
+
+def _miloco_backend_entries() -> list[tuple[int, int, str]]:
+    """能证明属于**本实例**的 miloco backend 条目（launcher + python 子进程）。
+
+    三个条件缺一不可：同 uid（本 CLI 只能管本用户）、命令行匹配
+    ``-m miloco.main``、进程环境里的 MILOCO_HOME 等于当前 home。同机另一套
+    miloco（不同 home / 端口）因此不会被当成残留。
+    """
+    uid = os.getuid()
+    return [
+        (pid, ppid, cmd)
+        for pid, ppid, entry_uid, cmd in _scan_ps_entries()
+        if entry_uid == uid
+        and _MILOCO_BACKEND_RE.search(cmd)
+        and _same_miloco_home(pid)
+    ]
+
+
 def _find_miloco_backend_pids() -> list[int]:
-    """枚举属于 miloco 后端的进程（launcher stub 与它的 python 子进程都算）。
+    """枚举属于**本实例**的后端进程（launcher stub 与它的 python 子进程都算）。
 
     只给 stop 的升级路径用：SIGKILL 打在 job 主进程(launcher)上时，真正干活的 python
     子进程不会跟着死，会变成 ppid=1 的孤儿继续初始化 —— 实测多活十几秒，且初始化完
-    还会去 bind 端口。按「可证明属于 miloco」全扫一遍才收得干净。
+    还会去 bind 端口。按「可证明属于本实例」全扫一遍才收得干净；同机另一套
+    miloco（不同 MILOCO_HOME）不碰。
     """
-    return _scan_ps(lambda cmd: bool(_MILOCO_BACKEND_RE.search(cmd)))
+    return [pid for pid, _ppid, _cmd in _miloco_backend_entries()]
 
 
 def _kill_miloco_backends(url: str, fallback_pid: int | None) -> None:
-    """SIGKILL 掉属于 miloco 的后端进程（按进程名全扫 + 端口/fallback 兜底）。
+    """SIGKILL 掉属于**本实例**的后端进程（按进程名扫 + 端口/fallback 兜底）。
 
     为什么要全扫：只杀 launcher/job 主进程的话，它的 python 子进程不会跟着死，会成
     ppid=1 的孤儿继续初始化、最后去 bind 端口 —— 等于"报了 stopped 后端又起来"。
 
-    ``_find_miloco_backend_pids`` 的结果本身就是命令行匹配出来的、天然可证明；端口
-    反查与 fallback 两个来源**可能是用户其它服务**（比如它占用了 miloco 的端口），
-    所以必须过一遍 ``_is_miloco_backend_proc`` 才允许 SIGKILL —— 与
-    ``_cleanup_stale_port_holder`` / ``_launchd_stop`` 的端口兜底同一道验证。
+    ``_find_miloco_backend_pids`` 的结果是命令行 + uid + MILOCO_HOME 三重匹配出来的、
+    天然可证明；端口反查与 fallback 两个来源**可能是用户其它服务**（比如它占用了
+    miloco 的端口），所以必须过一遍 ``_is_miloco_backend_proc``（uid + 命令行）才
+    允许 SIGKILL —— 与 ``_cleanup_stale_port_holder`` / ``_launchd_stop`` 的端口兜底
+    同一道验证。端口本身就是本 home 配置的，故不需要再比 MILOCO_HOME。
     """
     proven = _find_miloco_backend_pids()
     extra = [pid for pid in (_find_pid_by_port(url), fallback_pid) if pid]
@@ -615,6 +718,111 @@ def _launchd_backend_pid() -> int | None:
     return int(m.group(1)) if m else None
 
 
+def _launchd_job_pids() -> set[int]:
+    """当前 job 的 launcher 及其直接子进程(backend python) PID。
+
+    重启前快照:重启后这些 PID 还活着,就是没退干净的旧实例。job 未运行时为空。
+    python 一定是 launcher 的直接子进程 —— 签名启动器只 posix_spawn 这一个进程。
+    这里不按 MILOCO_HOME 过滤:快照的身份来自 launchd 的 job pid 本身,即使
+    `ps eww` 读不到环境(或 home 在 start 之后被改过)也要能按 PID 收口。
+    """
+    launcher = _launchd_backend_pid()
+    if launcher is None:
+        return set()
+    uid = os.getuid()
+    return {launcher} | {
+        pid
+        for pid, ppid, entry_uid, cmd in _scan_ps_entries()
+        if ppid == launcher and entry_uid == uid and _MILOCO_BACKEND_RE.search(cmd)
+    }
+
+
+# 收残留时给旧进程的 SIGTERM 宽限。旧实例正常 1~3s 就退完;过了这个时间还在,
+# 基本就是卡在关停里、再等也不会退,直接 SIGKILL。只在真出现残留下才付这段延迟。
+_REAP_GRACE_S = 3.0
+
+
+def _reap_pids(pids: list[int], grace: float = _REAP_GRACE_S) -> list[int]:
+    """收掉一组已判定属于本实例的 backend PID，并打一行可审计的 stderr。"""
+    for pid in pids:
+        _terminate(pid, grace=grace)
+    if pids:
+        print(
+            "[miloco-cli] reaped stale backend process(es): "
+            + ", ".join(str(pid) for pid in pids),
+            file=sys.stderr,
+        )
+    return pids
+
+
+def _reap_snapshot(stale_pids: set[int], grace: float = _REAP_GRACE_S) -> list[int]:
+    """bootout 后、bootstrap 前，按快照精确收旧 job 的残留进程。
+
+    这一步必须在 bootstrap 之前：旧实例若卡到连 SIGTERM 都没处理，监听 socket
+    没释放，新实例会 bind 失败、健康检查永远过不去（健康检查在 reaper 之前）。
+    快照本身就是"属于哪个实例"的证明，故只复核 uid + 命令行（防 PID 复用）；
+    不依赖 MILOCO_HOME —— 这一步即使 ps eww 读不到环境也要能收口。
+    """
+    if not stale_pids:
+        return []
+    uid = os.getuid()
+    alive = [
+        (pid, ppid)
+        for pid, ppid, entry_uid, cmd in _scan_ps_entries()
+        if pid in stale_pids and entry_uid == uid and _MILOCO_BACKEND_RE.search(cmd)
+    ]
+    # python 先收:它是 launcher 的 waitpid 对象,先退出能让 launcher 立刻返回;
+    # 反过来先收 ppid==1 的 launcher 要等满 grace 才轮到 python,最坏 2×grace。
+    alive.sort(key=lambda item: item[1] == 1)
+    return _reap_pids([pid for pid, _ppid in alive], grace=grace)
+
+
+def _reap_stale_backends(stale_pids: set[int]) -> None:
+    """健康检查通过后的兜底回收。
+
+    两类目标(以及旧 launcher 的 python 子进程):
+    - ``stale_pids``:bootout 前快照里、重启后仍活着的旧 job 进程;
+    - ``ppid == 1`` 的历史孤儿:launchd 只收 job 主进程(launcher),python 子进程
+      被 reparent 后既不监听端口、job 也已卸载,按端口 / job 的清理都匹配不到。
+
+    ``_miloco_backend_entries`` 已把范围钉死在「同 uid + 同 MILOCO_HOME」:
+    同机另一套 miloco(不同 home / 端口)不会被当成孤儿;用户手工起的 dev 实例
+    只要用不同 home 也安全。
+    拿不到当前 job 主进程时直接放弃:分不清新旧实例,误杀新实例的代价远大于漏收。
+    """
+    current_launcher = _launchd_backend_pid()
+    if current_launcher is None:
+        return
+    entries = _miloco_backend_entries()
+    # 扫描期间 launchd 可能重建了新实例:两次读取不一致就放弃,避免把新 launcher
+    # 当成旧残留(它同样 ppid==1)。
+    if _launchd_backend_pid() != current_launcher:
+        return
+    keep = {current_launcher} | {
+        pid for pid, ppid, _cmd in entries if ppid == current_launcher
+    }
+    victims = {
+        pid
+        for pid, ppid, _cmd in entries
+        if pid not in keep and (pid in stale_pids or ppid == 1)
+    }
+    # 旧 launcher 的 python 子进程:签名启动器只 spawn 一个直接子进程,一层就够。
+    victims |= {
+        pid for pid, ppid, _cmd in entries if ppid in victims and pid not in keep
+    }
+    # 扫完到轮到自己 kill 之间可能隔了几秒(前面 victim 的 grace),逐个复核
+    # 命令行 + home,防 PID 复用后误杀无关进程。按 entries 顺序输出,便于日志对照。
+    targets = [
+        pid
+        for pid, _ppid, _cmd in entries
+        if pid in victims and _is_miloco_backend_proc(pid) and _same_miloco_home(pid)
+    ]
+    # python 先收(理由同 _reap_snapshot):launcher 的 waitpid 会立刻返回。
+    ppid_of = {pid: ppid for pid, ppid, _cmd in entries}
+    targets.sort(key=lambda pid: ppid_of.get(pid) == 1)
+    _reap_pids(targets)
+
+
 # launchd 不继承登录 shell 环境(实测只给 OSLogRateLimit / XPC_* / SSH_AUTH_SOCK /
 # LOGNAME / USER / HOME / SHELL / TMPDIR 和最小 PATH 共 10 个)。supervisord 时代
 # backend 是 shell 启动链的子孙进程、继承整套环境,以下两类因此会**静默失效**:
@@ -715,6 +923,11 @@ def _generate_launchagent_plist(cmd: list[str]) -> None:
         # launchd 内建 ~10s ThrottleInterval 防紧循环;"放弃"语义由 CLI 侧
         # _launchd_crashloop_check 在健康探测窗口内补。
         "KeepAlive": {"SuccessfulExit": False},
+        # launchd 只收 job 主进程(启动器),不递归收 python 子进程。30s 覆盖常见
+        # 关停路径(uvicorn 等在途请求最多 10s + perception stop 最多 10s);
+        # lifespan 里仍有几个无界 await,所以这不是硬保证 —— 真正的兜底是
+        # start/restart 健康后的残留回收(_reap_stale_backends)。
+        "ExitTimeOut": _LAUNCHD_EXIT_TIMEOUT_S,
         "StandardOutPath": launchd_stdio,
         "StandardErrorPath": launchd_stdio,
         "WorkingDirectory": str(miloco_home()),
@@ -737,10 +950,17 @@ def _generate_launchagent_plist(cmd: list[str]) -> None:
     os.replace(tmp, plist_path)
 
 
-# 等 bootout 把 job 从 launchd 卸掉的预算。必须覆盖 launchd 的 ExitTimeOut
-# (plist 未覆盖 → 默认 20s:SIGTERM → 等 20s → SIGKILL):后端要收感知管线、中枢
-# 连接、在途请求,退出超过个位数秒是常态 —— 同文件 _launchd_stop 把 grace 提到 30s
-# 正是这个理由,这里不能还停在 8s。循环一探到 job 消失就立刻继续,正常路径不变慢。
+# launchd 给 job 主进程(签名启动器)的收尾时间:SIGTERM → 等这么久 → SIGKILL。
+# 取 30s 是为了覆盖常见关停路径(uvicorn timeout_graceful_shutdown 10s + lifespan
+# 里 perception stop 最多 10s);lifespan 仍有几个无界 await,30s 不是硬保证 ——
+# 真正的兜底是 start/restart 健康后的残留回收。必须短于
+# _LAUNCHD_BOOTOUT_WAIT_S,否则 stop/restart 会先放弃等卸载。
+_LAUNCHD_EXIT_TIMEOUT_S = 30
+
+# 等 bootout 把 job 从 launchd 卸掉的预算。必须覆盖 launchd 的 ExitTimeOut:
+# 后端要收感知管线、中枢连接、在途请求,退出超过个位数秒是常态 —— 同文件
+# _launchd_stop 把 grace 提到 30s 正是这个理由,这里不能还停在 8s。循环一探到
+# job 消失就立刻继续,正常路径不变慢。
 _LAUNCHD_BOOTOUT_WAIT_S = 35.0
 
 _LAUNCHD_STDIO_KEEP_LINES = 200
@@ -810,12 +1030,16 @@ def _trim_launchd_stdio() -> None:
         pass  # 兜底日志的裁剪失败不该阻断 start / stop / restart
 
 
-def _launchd_reload() -> tuple[bool, str]:
-    """bootout(容错)+ 等 launchd 拆卸完成 + bootstrap 重新加载（picks up 重写后的 plist）。
+def _launchd_reload(stale_pids: set[int] | None = None) -> tuple[bool, str]:
+    """bootout(容错)+ 等 launchd 拆卸完成 + 收旧 job 残留 + bootstrap 重新加载。
 
     直接 bootout 后立刻 bootstrap 会撞 launchd 拆卸竞态,报
     ``Bootstrap failed: 5: Input/output error``。故 bootout 后轮询到 job 真正从
     launchd 消失再 bootstrap,并对该竞态做有限重试。
+
+    ``stale_pids`` 是 bootout 前快照的旧 job 进程。job 从 launchd 域里消失不代表
+    进程已退出(launchd 只负责 SIGKILL 启动器);必须先按快照收掉,否则旧实例
+    卡在关停里时会继续占着监听端口/日志 fd,新实例 bind 失败、健康检查永远过不去。
 
     等待超时视为**明确失败**(返回 False),不再往下 bootstrap:那之后的每一步都建立在
     "job 已消失"这个前提上,详见下面 `if _launchd_is_loaded()` 处的注释。
@@ -838,7 +1062,10 @@ def _launchd_reload() -> tuple[bool, str]:
             f"旧 job 在 {_LAUNCHD_BOOTOUT_WAIT_S:.0f}s 内未从 launchd 卸载,"
             "已放弃 bootstrap;请稍后重试 miloco-cli service restart"
         )
-    # job 已从 launchd 消失,此刻没人持有 launchd-stdio.log 的 fd → 可以安全裁剪
+    # job 已从 launchd 消失,但 python 可能还卡在关停里(launchd 只收启动器)。
+    # 先按快照收掉,释放监听端口与 launchd-stdio.log 的 fd,再裁剪、再 bootstrap。
+    _reap_snapshot(stale_pids or set())
+    # 此刻没人持有 launchd-stdio.log 的 fd → 可以安全裁剪
     # (bootstrap 之后再裁就可能撞上持有旧偏移的写方)。
     _trim_launchd_stdio()
     err = ""
@@ -963,11 +1190,11 @@ def _launchd_crashloop_check() -> Callable[[], bool]:
 
 
 def _is_miloco_backend_proc(pid: int) -> bool:
-    """判断进程是不是 miloco backend(命令行含 ``-m miloco.main``)。
+    """判断进程是不是**本用户**的 miloco backend(同 uid + 命令行含 ``-m miloco.main``)。
 
-    用于启动前按端口清理：只允许杀可证明属于 miloco 的残留进程，绝不误杀
-    用户其它服务占用了同一端口的情况。token 级匹配(``-m`` + ``miloco.main``
-    词边界),避免命中 vim/grep miloco.main.py 等无关进程。
+    用于启动前按端口清理：只允许杀可证明属于本实例的残留进程，绝不误杀
+    用户其它服务占用了同一端口、或别的用户的 miloco 部署。token 级匹配
+    (``-m`` + ``miloco.main`` 词边界),避免命中 vim/grep miloco.main.py 等无关进程。
 
     ``-ww`` 不可省:macOS 的 BSD ps 在 stdout 不是 tty 时(``capture_output=True``
     就是管道)把 command 截断到 80 列,只有 -ww 解除。安装器写进 plist 的
@@ -978,14 +1205,22 @@ def _is_miloco_backend_proc(pid: int) -> bool:
     """
     try:
         out = subprocess.run(
-            ["ps", "-ww", "-p", str(pid), "-o", "command="],
+            ["ps", "-ww", "-p", str(pid), "-o", "uid=,command="],
             capture_output=True,
             text=True,
             timeout=5,
         )
     except Exception:
         return False
-    return bool(_MILOCO_BACKEND_RE.search(out.stdout))
+    parts = out.stdout.strip().split(None, 1)
+    if len(parts) < 2:
+        return False
+    try:
+        if int(parts[0]) != os.getuid():
+            return False
+    except ValueError:
+        return False
+    return bool(_MILOCO_BACKEND_RE.search(parts[1]))
 
 
 def _reap_legacy_supervisord() -> list[int]:
@@ -1086,6 +1321,9 @@ def _launchd_start(cfg: dict, pretty: bool) -> None:
         print_result({"error": f"launchctl bootstrap failed: {err}"}, pretty)
         sys.exit(1)
     _wait_for_health(cfg, pretty, fatal_check=_launchd_crashloop_check())
+    # 新实例已健康:历史孤儿(launchd 只收启动器留下的 ppid=1 python)在这里收掉。
+    # start 时没有旧 job,故快照为空,只命中 ppid==1 的老残留。
+    _reap_stale_backends(set())
     print_result(
         {"code": 0, "message": "started", "pid": _launchd_backend_pid()}, pretty
     )
@@ -1104,6 +1342,10 @@ def _launchd_stop(cfg: dict, pretty: bool, quiet: bool = False) -> None:
     backend_pid = _launchd_backend_pid() or _find_pid_by_port(url)
     legacy = _reap_legacy_supervisord()  # 混合态:连带停掉残留的老 supervisord
     acted = _launchd_is_loaded() or backend_pid is not None or bool(legacy)
+    # bootout 前快照 job 进程:job 从 launchd 消失 ≠ 进程已退出(launchd 只收
+    # 启动器),下面按这份快照补回收。未就绪档不扫:下面 _kill_miloco_backends
+    # 会按名全扫 SIGKILL,而那一档只有 3s 总预算,不该多花一次 ps。
+    stale_pids = _launchd_job_pids() if ready else set()
     _launchctl("bootout", _launchd_target())  # 未加载时报错,忽略;同时撤掉 KeepAlive
     # 等 job 真正从 launchd 消失,复用 _launchd_reload 的等待预算:bootout 只是
     # 发出拆卸请求,backend 收尾(感知管线/中枢连接/在途请求)可能耗时到 30s 量级,
@@ -1125,6 +1367,13 @@ def _launchd_stop(cfg: dict, pretty: bool, quiet: bool = False) -> None:
         # 拉起来。为什么必须按进程名全扫,见 _kill_miloco_backends 的 docstring。
         _kill_miloco_backends(url, backend_pid)
         unloaded = _wait_launchd_unload(deadline)
+    # 就绪后端可能卡在 lifespan 关停里,launchd 到 ExitTimeOut 只杀启动器 —— 按
+    # bootout 前的快照补一刀(未就绪档上面已 SIGKILL,这里通常是空集)。预算到点
+    # 则 grace 归零直接 SIGKILL,不额外拖长 stop。
+    _reap_snapshot(
+        stale_pids,
+        grace=min(_REAP_GRACE_S, max(0.0, deadline - time.time())),
+    )
     # 兜底:bootout 后仍在监听端口的残留进程——只清理可证明属于 miloco 的
     # (命令行含 -m miloco.main),绝不误杀用户其它服务(与 _launchd_start 一致)。
     port_pid = _find_pid_by_port(url)
@@ -1176,6 +1425,10 @@ def _launchd_restart(cfg: dict, pretty: bool) -> None:
     _launcher_ready_or_exit(pretty)
     cmd = _server_cmd_or_exit(pretty)
     _reap_legacy_supervisord()  # 升级迁移:先清残留 supervisord,免其 backend 占端口
+    # bootout 前快照旧 job 的进程(launcher + python):重启后还活着 = 没退干净。
+    # launchd 的 job 会先于进程消失(只负责 SIGKILL 启动器),所以不能靠"job 已卸载"
+    # 推断"旧实例已退出";这里按 PID 精确记账,不靠端口。
+    stale_pids = _launchd_job_pids()
     # 与 start 同一段清理,恢复路径必须对称。但只在 launchd 手上**没有**活着的
     # backend 时才做:有活实例时端口正是它在占,该由下面 _launchd_reload 的 bootout
     # 按 ExitTimeOut 优雅收走,而不是在这里先 SIGTERM/6s 后 SIGKILL 掐掉。要清的是
@@ -1183,11 +1436,14 @@ def _launchd_restart(cfg: dict, pretty: bool) -> None:
     if _launchd_backend_pid() is None:
         _cleanup_stale_port_holder(cfg, pretty)
     _generate_launchagent_plist(cmd)
-    ok, err = _launchd_reload()
+    ok, err = _launchd_reload(stale_pids)
     if not ok:
         print_result({"error": f"launchctl bootstrap failed: {err}"}, pretty)
         sys.exit(1)
     _wait_for_health(cfg, pretty, fatal_check=_launchd_crashloop_check())
+    # 新实例已健康:旧实例若卡在关停里(uvicorn 超时后 lifespan 仍可能挂),或历史
+    # 孤儿还留着,都在这里收掉 —— 否则它会带着整条感知管线继续抢摄像头。
+    _reap_stale_backends(stale_pids)
     print_result(
         {"code": 0, "message": "restarted", "pid": _launchd_backend_pid()}, pretty
     )
@@ -1240,11 +1496,26 @@ def _launchd_status(cfg: dict, pretty: bool) -> None:
 
 
 def _launchd_kill(cfg: dict, pretty: bool) -> None:
+    # 逃生舱也要覆盖本 PR 要治的孤儿:job 已卸载、python 被 reparent 成 ppid=1。
+    # bootout 前先快照旧 job,卸载后按 PID 收;再按 uid+home 兜底收历史孤儿。
+    stale_pids = _launchd_job_pids()
     _launchctl("bootout", _launchd_target())
     killed_supervisord = _reap_legacy_supervisord()  # 逃生舱:残留老 supervisord 也清
-    killed_backend: list[int] = []
+    killed_backend: list[int] = _reap_snapshot(stale_pids)
+    entries = _miloco_backend_entries()
+    roots = {pid for pid, ppid, _cmd in entries if ppid == 1}
+    orphans = {
+        pid for pid, ppid, _cmd in entries if pid in roots or ppid in roots
+    } - set(killed_backend)
+    ppid_of = {pid: ppid for pid, ppid, _cmd in entries}
+    orphan_list = sorted(orphans, key=lambda pid: (ppid_of.get(pid) == 1, pid))
+    killed_backend.extend(_reap_pids(orphan_list))
     port_pid = _find_pid_by_port(cfg["server"]["url"])
-    if port_pid and _is_miloco_backend_proc(port_pid):  # 只杀 miloco,不误杀用户进程
+    if (
+        port_pid
+        and port_pid not in killed_backend
+        and _is_miloco_backend_proc(port_pid)  # 只杀 miloco,不误杀用户进程
+    ):
         _terminate(port_pid)
         killed_backend.append(port_pid)
     if _is_port_in_use(cfg["server"]["url"]):
