@@ -165,7 +165,8 @@ def _scan_ps_entries() -> list[tuple[int, int, int, str]]:
         try:
             entries.append((int(parts[0]), int(parts[1]), int(parts[2]), parts[3]))
         except ValueError:
-            pass
+            # 前 N 列不是数字(表头 / 被信号打断的半行):跳过这一行,继续扫。
+            continue
     return entries
 
 
@@ -732,9 +733,7 @@ def _launchd_job_pids() -> set[int]:
     return {launcher} | {
         pid
         for pid, ppid, entry_uid, cmd in _scan_ps_entries()
-        if ppid == launcher
-        and entry_uid == uid
-        and _MILOCO_BACKEND_RE.search(cmd)
+        if ppid == launcher and entry_uid == uid and _MILOCO_BACKEND_RE.search(cmd)
     }
 
 
