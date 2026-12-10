@@ -333,6 +333,19 @@ export async function listDevices(homeId?: HomeId): Promise<Device[]> {
   return impl.realListDevices();
 }
 
+/** 轻量设备列表：只取元数据，不逐台拉 /status。概览首屏用这个，
+ *  完整属性状态由设备 tab 在后台再补。 */
+export async function listDevicesMeta(homeId?: HomeId): Promise<Device[]> {
+  if (!isPrimary(homeId)) return [];
+  return impl.realListDevicesMeta();
+}
+
+/** 设备页的完整属性：一次读状态容器批量快照，不逐台打 /status。 */
+export async function listDevicesFromState(homeId?: HomeId): Promise<Device[]> {
+  if (!isPrimary(homeId)) return [];
+  return impl.realListDevicesFromState();
+}
+
 /** did → 该设备的 spec 表。日志页把台账里的 iid 翻成人话用。
  *  与设备控制页共用同一个 /api/miot/home 取数与缓存，不额外拉每台设备的状态。 */
 export async function listDeviceSpecs(
