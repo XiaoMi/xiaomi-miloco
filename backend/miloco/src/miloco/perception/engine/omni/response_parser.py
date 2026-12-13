@@ -540,6 +540,8 @@ def parse_tier_c_verify_response(raw: dict[str, Any]) -> dict[str, Any]:
     期望输出 JSON: ``{"same_person": bool, "confidence": 0-1, "reason": str}``。
     解析失败 / 字段缺失一律降级为 same_person=False(保守:判不出就不写库)。
     """
+    from math import isfinite
+
     fallback = {"same_person": False, "confidence": 0.0, "reason": "校验响应解析失败"}
     content = _extract_content(raw)
     if not content:
@@ -550,12 +552,21 @@ def parse_tier_c_verify_response(raw: dict[str, Any]) -> dict[str, Any]:
         return fallback
     if not isinstance(data, dict):
         return fallback
+    same_person = (
+        data.get("same_person") is True
+        and all(field in data for field in ("same_person", "confidence", "reason"))
+        and isinstance(data.get("reason"), str)
+    )
     try:
         conf = float(data.get("confidence", 0.0))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         conf = 0.0
+        same_person = False
+    if not isfinite(conf):
+        conf = 0.0
+        same_person = False
     return {
-        "same_person": bool(data.get("same_person", False)),
+        "same_person": same_person,
         "confidence": max(0.0, min(1.0, conf)),
         "reason": str(data.get("reason", ""))[:50],
     }
