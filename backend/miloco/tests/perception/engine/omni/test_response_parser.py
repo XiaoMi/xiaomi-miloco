@@ -207,6 +207,83 @@ class TestParseTierCVerifyResponse:
         )
         assert out == {"same_person": True, "confidence": 0.9, "reason": "脸型一致"}
 
+    def test_complete_response_controls(self):
+        out = parse_tier_c_verify_response(
+            _wrap('{"same_person": false, "confidence": 0.9, "reason": "different people"}')
+        )
+        assert out == {"same_person": False, "confidence": 0.9, "reason": "different people"}
+        out = parse_tier_c_verify_response(
+            _wrap('{"same_person": true, "confidence": "0.9", "reason": "same person"}')
+        )
+        assert out == {"same_person": True, "confidence": 0.9, "reason": "same person"}
+        out = parse_tier_c_verify_response(
+            _wrap('{"same_person": true, "confidence": 5, "reason": "same person"}')
+        )
+        assert out == {"same_person": True, "confidence": 1.0, "reason": "same person"}
+
+    def test_string_false_is_not_a_positive_verification(self):
+        out = parse_tier_c_verify_response(
+            _wrap('{"same_person": "false", "confidence": 0.9, "reason": "different people"}')
+        )
+        assert out["same_person"] is False
+
+    def test_string_true_is_not_a_boolean_verification(self):
+        out = parse_tier_c_verify_response(
+            _wrap('{"same_person": "true", "confidence": 0.9, "reason": "same person"}')
+        )
+        assert out["same_person"] is False
+
+    def test_numeric_flag_is_not_a_boolean_verification(self):
+        out = parse_tier_c_verify_response(
+            _wrap('{"same_person": 1, "confidence": 0.9, "reason": "same person"}')
+        )
+        assert out["same_person"] is False
+
+    def test_missing_reason_is_not_a_positive_verification(self):
+        out = parse_tier_c_verify_response(
+            _wrap('{"same_person": true, "confidence": 0.9}')
+        )
+        assert out["same_person"] is False
+
+    def test_missing_confidence_is_not_a_positive_verification(self):
+        out = parse_tier_c_verify_response(
+            _wrap('{"same_person": true, "reason": "same person"}')
+        )
+        assert out["same_person"] is False
+
+    def test_unparseable_confidence_is_not_a_positive_verification(self):
+        out = parse_tier_c_verify_response(
+            _wrap('{"same_person": true, "confidence": "high", "reason": "same person"}')
+        )
+        assert out["same_person"] is False
+
+    def test_null_reason_is_not_a_positive_verification(self):
+        out = parse_tier_c_verify_response(
+            _wrap('{"same_person": true, "confidence": 0.9, "reason": null}')
+        )
+        assert out["same_person"] is False
+
+    def test_nan_confidence_is_not_a_positive_verification(self):
+        out = parse_tier_c_verify_response(
+            _wrap('{"same_person": true, "confidence": "NaN", "reason": "same person"}')
+        )
+        assert out["same_person"] is False
+        assert out["confidence"] == 0.0
+
+    def test_infinite_confidence_is_not_a_positive_verification(self):
+        out = parse_tier_c_verify_response(
+            _wrap('{"same_person": true, "confidence": "Infinity", "reason": "same person"}')
+        )
+        assert out["same_person"] is False
+        assert out["confidence"] == 0.0
+
+    def test_overflowing_confidence_is_not_a_positive_verification(self):
+        out = parse_tier_c_verify_response(
+            _wrap(json.dumps({"same_person": True, "confidence": 10**400, "reason": "same person"}))
+        )
+        assert out["same_person"] is False
+        assert out["confidence"] == 0.0
+
     def test_malformed_json_falls_back(self):
         out = parse_tier_c_verify_response(_wrap("not json at all"))
         assert out["same_person"] is False
