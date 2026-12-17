@@ -368,6 +368,8 @@ async def _collect_stream_response(
     body: dict[str, Any],
     adapter: OmniProviderAdapter,
     telemetry: OmniCallTelemetry | None = None,
+    *,
+    timeout: httpx.Timeout | None = None,
 ) -> dict[str, Any]:
     """读取 SSE 流并拼接为等效的非流式响应 dict（OpenAI 形态）。
 
@@ -379,6 +381,7 @@ async def _collect_stream_response(
     usage: dict[str, Any] = {}
     async with client.stream(
         "POST", url, headers=headers, json=body,
+        timeout=timeout if timeout is not None else httpx.USE_CLIENT_DEFAULT,
     ) as resp:
         if telemetry is not None:
             telemetry.record_response(resp)

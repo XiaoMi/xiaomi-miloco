@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import threading
 import time
 from collections import Counter
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -273,27 +275,55 @@ async def run_omni_fused(
 # "Event loop is closed"。所以这里按 loop 缓存：每个 loop 一个 client，loop
 # 不匹配（前一个 loop 已关闭）时重建。生产长跑场景下 loop 是稳定的同一个，
 # 与单 client 等价，没有性能损失。
-# 客户端不显式关闭（进程退出由 OS 回收）。
 # omni_client.py 的 non-fused 路径暂不复用（改动面更大），后续可统一。
-_fused_http_client: "httpx.AsyncClient | None" = None
-_fused_http_client_loop: "asyncio.AbstractEventLoop | None" = None
+_FUSED_MAX_CONNECTIONS = 8
+_fused_clients = threading.local()
 
 
-def _get_fused_http_client(timeout: float) -> httpx.AsyncClient:
-    global _fused_http_client, _fused_http_client_loop
+@dataclass
+class _FusedClient:
+    loop: asyncio.AbstractEventLoop
+    client: httpx.AsyncClient
+    in_flight: int = 0
+    pool_timeouts: int = 0
+
+    def acquire(self, timeout: float | None) -> httpx.Timeout:
+        queued = self.in_flight >= _FUSED_MAX_CONNECTIONS
+        self.in_flight += 1
+        # 池已满时多相机排队是正常现象，不能缩短等待而误触发熔断。
+        # 只在本应有空位时限制取连接的时间；读写仍按本次推理配置。
+        pool_wait = timeout if queued or timeout is None else min(timeout, 10.0)
+        return httpx.Timeout(timeout, connect=10.0, pool=pool_wait)
+
+    async def release(self, *, pool_timeout: bool) -> None:
+        self.in_flight -= 1
+        self.pool_timeouts = self.pool_timeouts + 1 if pool_timeout else 0
+        # 单次超时可能只是多相机并发占满连接。连续 3 次且没有在途请求才回收，
+        # 避免打断正常推理。熔断探测使用独立 client，探测成功不代表本池已恢复。
+        if self.in_flight or self.pool_timeouts < 3:
+            return
+        # 先摘除再 await，避免并发调用拿到正在关闭的 client。
+        if _fused_clients.current is self:
+            _fused_clients.current = None
+        try:
+            async with asyncio.timeout(5):
+                await self.client.aclose()
+        except Exception:
+            logger.warning("[omni] 关闭失效的 fused 连接池失败", exc_info=True)
+
+
+def _get_fused_http_client() -> _FusedClient:
     loop = asyncio.get_running_loop()
-    if (
-        _fused_http_client is None
-        or _fused_http_client_loop is not loop
-        or _fused_http_client.is_closed
-    ):
-        # 旧 client 绑定的 loop 已不可用——丢弃（GC 自然回收），新 loop 重建。
-        _fused_http_client = httpx.AsyncClient(
-            timeout=httpx.Timeout(timeout, connect=10.0),
-            limits=httpx.Limits(max_keepalive_connections=4, max_connections=8),
+    # InferenceWorker 重启时新旧线程可能短暂共存，避免旧线程清掉新线程的池。
+    cached: _FusedClient | None = getattr(_fused_clients, "current", None)
+    if cached is None or cached.loop is not loop or cached.client.is_closed:
+        client = httpx.AsyncClient(
+            limits=httpx.Limits(
+                max_keepalive_connections=4, max_connections=_FUSED_MAX_CONNECTIONS
+            ),
         )
-        _fused_http_client_loop = loop
-    return _fused_http_client
+        cached = _fused_clients.current = _FusedClient(loop, client)
+    return cached
 
 
 async def _call_omni_messages(
@@ -328,7 +358,8 @@ async def _call_omni_messages(
     forced_stream = body.get("stream", False)
     url = adapter.endpoint(config.base_url, config.model, stream=forced_stream)
 
-    client = _get_fused_http_client(config.timeout)
+    pool: _FusedClient | None = None
+    pool_timeout = False
     cb = get_omni_circuit_breaker()
     t0 = time.monotonic()
     telemetry = OmniCallTelemetry(streaming=bool(forced_stream), started_at=t0)
@@ -338,8 +369,11 @@ async def _call_omni_messages(
     headers = build_request_headers(adapter, config.base_url, api_key)
     try:
         await cb.before_call()
+        pool = _get_fused_http_client()
+        timeout = pool.acquire(config.timeout)
+        client = pool.client
         if not forced_stream:
-            resp = await client.post(url, headers=headers, json=body)
+            resp = await client.post(url, headers=headers, json=body, timeout=timeout)
             telemetry.record_response(resp)
             classified = classify_response(resp)
             if classified is not None:
@@ -364,7 +398,7 @@ async def _call_omni_messages(
             # classify + record_failure 后再抛,与非流路径行为对齐。
             try:
                 raw = await _collect_stream_response(
-                    client, url, headers, body, adapter, telemetry=telemetry
+                    client, url, headers, body, adapter, telemetry=telemetry, timeout=timeout
                 )
             except httpx.HTTPStatusError as e:
                 classified = classify_response(e.response)
@@ -404,6 +438,7 @@ async def _call_omni_messages(
     except OmniError:
         raise
     except Exception as e:
+        pool_timeout = isinstance(e, httpx.PoolTimeout)
         if not isinstance(e, httpx.HTTPStatusError):
             await cb.record_failure(classify_exception(e))
         error = {"code": e.__class__.__name__, "msg": str(e)[:512]}
@@ -413,6 +448,8 @@ async def _call_omni_messages(
         ) from e
     finally:
         latency_ms = 0.0 if short_circuited else (time.monotonic() - t0) * 1000
+        if pool is not None:
+            await pool.release(pool_timeout=pool_timeout)
         telemetry_data = telemetry.to_dict(duration_ms=latency_ms)
         push_omni_trace(
             request_messages=messages,
