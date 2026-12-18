@@ -33,9 +33,10 @@ import uuid
 from collections import deque
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Literal, Mapping
+from typing import TYPE_CHECKING, Literal, Mapping, cast
 
 if TYPE_CHECKING:
+    from miloco.perception.schema import CameraExitWait, CameraExitWaitFactory
     from miloco.task_record.service import TaskRecordService
 
 from miot.types import MIoTActionParam, MIoTGetPropertyParam, MIoTSetPropertyParam
@@ -65,6 +66,7 @@ from miloco.rule.schema import (
     TriggerOutcome,
     parse_device_iid,
 )
+from miloco.task.schema import ActionExecutionMode
 from miloco.task.state_machine import (
     ActionSlot,
     SignalKind,
@@ -81,6 +83,23 @@ logger = logging.getLogger(__name__)
 
 _EMPTY_RESULT_MSG = "MIoT 返回为空/不可判定,无法确认执行结果"
 _IOT_RECONCILE_CONTEXT = "iot_reconcile_exit"
+
+# 按设备并发时的在飞设备数上限。动作通常只涉及个位数设备, 这道闸是防一个
+# task 配了几十台设备时把网关/云端瞬时打满。
+_RULE_DEVICE_PARALLEL_LIMIT = 16
+# 每个设备组的兜底墙钟: 组内动作数 × 该值。正常路径由 miot SDK 的本地 RPC
+# 5s / 云端 HTTP 30s(读) 或 15s(写) 先收口, 这里只防某个 await 永久挂住、
+# 把 gather 和整条 rule fire 一起拖死。超时不是"动作失败"的新语义, 而是让
+# 等待有终点。
+#
+# 一条幂等 prop 动作最多走两次 SDK 调用：先 get 预检现值, 再 set 下发。
+# 两趟的云端上限不同：预检读走 get_props_async 默认 30s, 下发 set 是 15s;
+# 本地 RPC 每次先试 5s, 读超时会把 did 打进本地冷却。常见最坏是
+# 5 + 30 + 15 = 50s; 若云端读恰好耗尽 30s, 本地冷却同时到期, 下发还会
+# 再试一次本地 5s, 严格上界 5 + 30 + 5 + 15 = 55s。预算取 60s 覆盖该
+# 极端路径; 低于 55s 会把「本地刚超时、云端还能赶完」的动作误判成超时,
+# 取消时还会跳过台账。
+_RULE_ACTION_WATCHDOG_SECONDS = 60.0
 
 
 def _summarize_rule_result(obj: object) -> tuple[bool, int | None, str | None]:
@@ -211,6 +230,17 @@ def _slot_for(rule: Rule, event: RuleEvent) -> ActionSlot | None:
     return slot_for_edge(rule.resolved_direction.value, kind)
 
 
+def _resolve_slot(
+    rule: Rule, event: RuleEvent, action_slot: ActionSlot | None = None
+) -> ActionSlot | None:
+    """本次 fire 用哪个槽：状态机显式指定的优先，否则按方向/事件反推。
+
+    取动作与取执行方式必须走同一个函数，否则「从哪个槽执行」和「读哪个槽的
+    开关」会在状态机派发的路径上分叉。
+    """
+    return action_slot or _slot_for(rule, event)
+
+
 def _edge_timestamp(slot: ActionSlot | None, edge_at: str) -> dict[str, str]:
     """边沿发生的墙上时刻 → agent 认得的键名。键名跟着槽走, 不跟着边沿的方向走。
 
@@ -270,6 +300,7 @@ class RuleRuntimeState:
     sources: dict[str, PerSourceState] = field(default_factory=dict)
     last_rule_state: bool = False
     exit_debounce_task: "asyncio.Task | None" = None
+    camera_exit_task: asyncio.Task[None] | None = None
     exit_debounce_at: float | None = None
     duration_window: "deque[int] | None" = None
     last_duration_round: int | None = None
@@ -278,6 +309,11 @@ class RuleRuntimeState:
     # 正常退出的那个感知周期不写事件, 父指针不能在退出那一刻现找, 只能这时存着。
     round_trigger_event_id: str | None = None
     action_cooldown: dict[tuple[str, str], float] = field(default_factory=dict)
+
+    def cancel_camera_exit(self) -> None:
+        if self.camera_exit_task is not None:
+            self.camera_exit_task.cancel()
+            self.camera_exit_task = None
 
 
 @dataclass
@@ -590,7 +626,10 @@ class RuleRunner:
         state = self._state.get(rule_id)
         if state is None or not state.sources:
             return None
-        return or3(src.last_bool for src in state.sources.values())
+        matched = or3(src.last_bool for src in state.sources.values())
+        if state.camera_exit_task is not None and matched is False:
+            return None
+        return matched
 
     def mark_source_unknown(self, rule_id: str, source_did: str) -> None:
         """把一个 source 置成未就绪。源层在设备离线 / 叶子被删 / 求值失败时调。
@@ -605,6 +644,7 @@ class RuleRunner:
         src.last_bool = None
         src.pending_exit = False
         state = self._state[rule_id]
+        state.cancel_camera_exit()
         pending = state.exit_debounce_task
         if pending is not None:
             if not pending.done():
@@ -846,6 +886,7 @@ class RuleRunner:
         state = self._state.pop(rule_id, None)
         if state is None:
             return
+        state.cancel_camera_exit()
         if state.exit_debounce_task is not None and not state.exit_debounce_task.done():
             state.exit_debounce_task.cancel()
 
@@ -928,6 +969,7 @@ class RuleRunner:
         skip_flicker: bool = False,
         extra_metadata: dict | None = None,
         trigger_event_id: str | None = None,
+        camera_exit_wait: CameraExitWaitFactory | None = None,
     ) -> TriggerOutcome:
         """Per-frame, per-source state report from the perception engine.
 
@@ -1052,6 +1094,20 @@ class RuleRunner:
                 return out(TriggerOutcome.NOT_FIRED)
             new_rule_state = aggregated
             old_rule_state = rule_state.last_rule_state
+            if rule_state.camera_exit_task is not None:
+                if not new_rule_state and camera_exit_wait is not None:
+                    return out(TriggerOutcome.NOT_FIRED)
+                rule_state.cancel_camera_exit()
+            if (
+                old_rule_state and not new_rule_state and camera_exit_wait is not None
+                and rule.resolved_direction is not RuleDirection.GUARD
+                and (wait := camera_exit_wait(rule_id)) is not None
+            ):
+                # Keep the prior edge while peers finish, without keeping the source's inference slot.
+                rule_state.camera_exit_task = asyncio.create_task(
+                    self._finish_camera_exit(rule, rule_state, source_did, context, wait)
+                )
+                return out(TriggerOutcome.NOT_FIRED)
             rule_state.last_rule_state = new_rule_state
 
             if old_rule_state == new_rule_state:
@@ -1088,6 +1144,27 @@ class RuleRunner:
                     return dur_outcome
                 return dispatch_outcome
             return out(dispatch_outcome)
+
+    async def _finish_camera_exit(
+        self, rule: Rule, state: RuleRuntimeState, source_did: str, context: str,
+        wait: CameraExitWait,
+    ) -> None:
+        try:
+            current = await wait()
+            if state.camera_exit_task is not asyncio.current_task():
+                return
+            state.camera_exit_task = None
+            if (
+                current and self._rules.get(rule.id) is rule and self._state.get(rule.id) is state
+                and self._is_effectively_enabled(rule) and self.is_condition_satisfied(rule.id) is False
+            ):
+                state.last_rule_state = False
+                await self._dispatch_event(rule, RuleEvent.EXITED, source_did, context)
+        except Exception:
+            logger.exception("Deferred camera exit failed | rule=%s", safe_log(rule.id))
+        finally:
+            if state.camera_exit_task is asyncio.current_task():
+                state.camera_exit_task = None
 
     # ---- Debug / manual trigger ----
 
@@ -1133,6 +1210,7 @@ class RuleRunner:
         src = self._ensure_source(rule_id, source_did)
         src.last_bool = True
         state = self._state[rule_id]
+        state.cancel_camera_exit()
         state.last_rule_state = True
 
         # Cancel any pending exit debounce (same as ENTERED in _dispatch_event)
@@ -1954,6 +2032,7 @@ class RuleRunner:
         trigger_event_id: str | None = None,
     ) -> RuleExecuteResult | None:
         """Pick the slot for (mode, event), execute, write log."""
+        selected_slot = _resolve_slot(rule, event, action_slot)
         slot = self._select_slot(rule, event, action_slot)
         if slot is None:
             logger.debug(
@@ -1985,13 +2064,12 @@ class RuleRunner:
             # 相位跟触发它的事件走, 与台账两列同源: 退出边沿(含 debounce 之后那次真
             # fire)标 exit, 进入与达标都算触发支。
             phase = "exit" if event is RuleEvent.EXITED else "enter"
-            action_results = [
-                await self._execute_action(
-                    rule.id, a,
-                    phase=phase, trigger_event_id=trigger_event_id,
-                )
-                for a in value
-            ]
+            action_results = await self._execute_static_actions(
+                # kind == "static" 已收窄，但 ty 看不穿 tuple 联合的 destructuring。
+                rule.id, cast(list[RuleAction], value),
+                phase=phase, trigger_event_id=trigger_event_id,
+                mode=self._slot_execution_mode(rule.task_id, selected_slot),
+            )
             ok_all = all(r.result for r in action_results)
             exec_result = RuleExecuteResult(
                 event=event,
@@ -2032,6 +2110,115 @@ class RuleRunner:
         )
         return exec_result
 
+    def _slot_execution_mode(
+        self, task_id: str, slot: ActionSlot | None
+    ) -> ActionExecutionMode:
+        """该槽自己的执行方式。缺键/老库/老测试一律按串行。"""
+        if slot is None:
+            return "sequential"
+        mode = (self._task_actions.get(task_id) or {}).get(
+            f"{slot.value}_execution_mode"
+        )
+        return "parallel_by_device" if mode == "parallel_by_device" else "sequential"
+
+    async def _execute_static_actions(
+        self,
+        rule_id: str,
+        actions: list[RuleAction],
+        *,
+        phase: str | None,
+        trigger_event_id: str | None,
+        mode: ActionExecutionMode,
+    ) -> list[RuleActionExecuteResult]:
+        """执行一个静态动作槽，返回与输入等长、同序的结果。
+
+        ``sequential``（默认）逐条 await，与旧实现一致。
+        ``parallel_by_device`` 按 did 分组：组内仍按配置顺序一条条 await，
+        组间并发。``gather(return_exceptions=True)`` 就是 wait_all —— 一组
+        失败/超时不取消其他组；结果按原下标回填，rule_log 的动作顺序不随调度变化。
+
+        场景动作的影响面跨设备且未知，同槽只要有一处 scene 就整槽回退串行：
+        把场景和设备动作并发，会让"先开灯、再触发电影场景"这种顺序静默失效。
+        """
+        async def run_sequential() -> list[RuleActionExecuteResult]:
+            return [
+                await self._execute_action(
+                    rule_id, a,
+                    phase=phase, trigger_event_id=trigger_event_id,
+                )
+                for a in actions
+            ]
+
+        if mode != "parallel_by_device":
+            return await run_sequential()
+
+        if any(a.iid == SCENE_IID for a in actions):
+            logger.debug(
+                "Rule %s slot has scene action(s); parallel_by_device falls "
+                "back to sequential",
+                safe_log(rule_id),
+            )
+            return await run_sequential()
+
+        # dict 保持首次出现顺序；同 did 的多个动作装进同一组，组内顺序即配置顺序。
+        groups: dict[str, list[tuple[int, RuleAction]]] = {}
+        for index, action in enumerate(actions):
+            groups.setdefault(action.did, []).append((index, action))
+
+        results: list[RuleActionExecuteResult | None] = [None] * len(actions)
+        failures: dict[str, str] = {}
+        limiter = asyncio.Semaphore(_RULE_DEVICE_PARALLEL_LIMIT)
+
+        async def run_group(items: list[tuple[int, RuleAction]]) -> None:
+            for index, action in items:
+                results[index] = await self._execute_action(
+                    rule_id, action,
+                    phase=phase, trigger_event_id=trigger_event_id,
+                )
+
+        async def run_group_guarded(
+            did: str, items: list[tuple[int, RuleAction]]
+        ) -> None:
+            # 先排队再起表：闸门等待不算执行预算，否则 >16 个设备时，排在后面的
+            # 组可能还没轮到就被判超时。
+            async with limiter:
+                # 组内每条动作最坏两次 SDK 调用（预检读云端 30s，下发行云端
+                # 15s，各自先试 5s 本地；极端情况下发会再试一次本地）；这里
+                # 的墙钟按动作数放宽，只兜"某个 await 永久不返回"，不能比
+                # 单条动作的正常最坏耗时还短。
+                budget = _RULE_ACTION_WATCHDOG_SECONDS * len(items)
+                try:
+                    await asyncio.wait_for(run_group(items), timeout=budget)
+                except TimeoutError:
+                    failures[did] = "action_timeout"
+                    logger.warning(
+                        "Rule %s device group %s timed out after %.0fs; "
+                        "%d/%d action(s) left unexecuted",
+                        safe_log(rule_id), safe_log(did), budget,
+                        sum(1 for i, _ in items if results[i] is None),
+                        len(items),
+                    )
+                except Exception as e:  # noqa: BLE001 - _execute_action 已兜异常
+                    failures[did] = "action_group_failed"
+                    logger.error(
+                        "Rule %s device group %s failed: %s",
+                        safe_log(rule_id), safe_log(did), safe_log(e),
+                    )
+
+        await asyncio.gather(
+            *(run_group_guarded(did, items) for did, items in groups.items()),
+            return_exceptions=True,
+        )
+
+        for index, action in enumerate(actions):
+            if results[index] is None:
+                results[index] = RuleActionExecuteResult(
+                    action=action,
+                    result=False,
+                    error=failures.get(action.did, "action_group_failed"),
+                )
+        return [r for r in results if r is not None]
+
     def selects_no_action_on_enter(self, rule: Rule) -> bool:
         """这条规则的进入边沿此刻选不到任何动作吗。
 
@@ -2055,7 +2242,7 @@ class RuleRunner:
         actions = self._task_actions.get(rule.task_id) or {}
         # 调用方给了槽就用它 —— 状态机自己发起的动作按槽名派, 方向反推只对
         # "由某条 rule 的边沿引起"的动作成立。
-        slot = action_slot or _slot_for(rule, event)
+        slot = _resolve_slot(rule, event, action_slot)
         if slot is None:
             return None
 
@@ -2246,6 +2433,7 @@ class RuleRunner:
         import json as _json
 
         from miloco.miot.service import (
+            _action_timing_detail,
             _refusal_ledger_reason,
             _write_action_ledger,
         )
@@ -2261,6 +2449,8 @@ class RuleRunner:
         except Exception:
             _lvalue = None  # 参数不可序列化时不反噬规则执行
 
+        control_started_at: float | None = None
+        result_for_timing: object = None
         try:
             if is_prop:
                 params = [
@@ -2268,7 +2458,10 @@ class RuleRunner:
                         did=action.did, siid=siid, piid=p_a_id, value=action.value
                     )
                 ]
+                control_started_at = time.monotonic()
                 results = await self._miot_proxy.set_device_properties(params)
+                control_finished_at = time.monotonic()
+                result_for_timing = results
                 success, _lcode, _lmsg = _summarize_rule_result(results)
             else:
                 param = MIoTActionParam(
@@ -2277,7 +2470,10 @@ class RuleRunner:
                     aiid=p_a_id,
                     in_=action.params or [],
                 )
+                control_started_at = time.monotonic()
                 result = await self._miot_proxy.call_device_action(param)
+                control_finished_at = time.monotonic()
+                result_for_timing = result
                 success, _lcode, _lmsg = _summarize_rule_result(result)
             # 有实际结果时与 control_device 同口径(负码即失败,镜像 #394,msg 是失败码
             # 释义);空/不可判定返回按失败处理(见 _summarize_rule_result:未确认的执行
@@ -2290,6 +2486,9 @@ class RuleRunner:
                 value_json=_lvalue, result_code=_lcode, result_msg=_lmsg,
                 success=success, error=err, source="rule", source_id=rule_id,
                 phase=phase, trigger_event_id=trigger_event_id,
+                detail=_action_timing_detail(
+                    result_for_timing, control_started_at, control_finished_at
+                ),
             )
 
             # 冷却的用途是**防非幂等动作重复执行**,所以判据不是"成功",而是"这条指令
@@ -2328,6 +2527,10 @@ class RuleRunner:
                 ),
                 source="rule", source_id=rule_id,
                 phase=phase, trigger_event_id=trigger_event_id,
+                detail=(
+                    _action_timing_detail(None, control_started_at)
+                    if control_started_at is not None else None
+                ),
             )
             # 授权失效不逐条告警：失效是长期状态，而规则命中一次就下发一次——这条
             # 是量最大的下发路径，逐条打 ERROR 会把「什么时候失效」那一行淹掉。
