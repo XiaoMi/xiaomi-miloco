@@ -13,6 +13,7 @@ import { IconCamera, IconX } from "@/lib/icons";
 import { useEscClose } from "@/hooks/useEscClose";
 
 interface Props {
+  connected?: boolean;
   cameraName: string;
   roomName?: string;
   cameraDid: string;
@@ -25,6 +26,7 @@ interface Props {
 }
 
 export function LivePlayerPlaceholder({
+  connected = true,
   cameraName,
   roomName,
   cameraDid,
@@ -193,8 +195,9 @@ export function LivePlayerPlaceholder({
         )}
         {!disabled && !useFixed && (
           <div className="absolute right-3 bottom-3 inline-flex items-center gap-1.5 px-2 py-1 rounded-md bg-black/40 text-white text-caption pointer-events-none z-10">
-            <span className="w-1.5 h-1.5 rounded-full bg-success animate-pulse"></span>
-            LIVE
+            {connected ? (
+              <><span className="w-1.5 h-1.5 rounded-full bg-success animate-pulse" />LIVE</>
+            ) : t("devices.loadingStream")}
           </div>
         )}
       </div>
