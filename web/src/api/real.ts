@@ -936,6 +936,16 @@ export async function realDeviceSpecs(): Promise<
   return byDid;
 }
 
+/** Names and camera presence only, without per-device status reads. */
+export async function realDeviceDirectory() {
+  const home = await fetchMiotHome();
+  return home.data.devices.map((d) => ({
+    did: d.did,
+    name: cleanDeviceName(d.name),
+    category: mapCategory(d.category),
+  }));
+}
+
 export async function realListDevices(onDirectory?: (devices: Device[]) => void): Promise<Device[]> {
   const r = await fetchMiotHome();
   const devices = r.data.devices;

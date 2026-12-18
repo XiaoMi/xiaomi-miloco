@@ -88,7 +88,7 @@ export function useAsync<T>(
     }
     setLoading(true);
     fn((partial) => {
-      if (!cancelled) setData(partial);
+      if (!cancelled) setData((current) => current ?? partial);
     })
       .then((d) => {
         if (!cancelled) {

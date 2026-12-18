@@ -8,6 +8,7 @@ import {
   getHomeStatus,
   listOnDemandLogs,
   listCameras,
+  listDeviceDirectory,
   listDevices,
   listHomeEntries,
   listPersons,
@@ -175,6 +176,7 @@ function MainApp() {
   const scopeHomes = useAsync(() => listScopeHomes(homeId), [homeId], {
     errorLabel: t("app.loadScopeHomesFail"),
   });
+  const directory = useAsync(() => listDeviceDirectory(homeId), [homeId]);
   // Full property reads are needed only by the device controls page.
   const devices = useAsync<Device[]>((publish) => listDevices(homeId, publish), [homeId], {
     enabled: activeTab === "devices",
@@ -189,8 +191,8 @@ function MainApp() {
     errorLabel: t("app.loadOnDemandLogsFail", "Failed to load on-demand logs"),
   });
   const deviceNames = useMemo(
-    () => Object.fromEntries((devices.data ?? []).map((d) => [d.did, d.name])),
-    [devices.data],
+    () => Object.fromEntries((devices.data ?? directory.data ?? []).map((d) => [d.did, d.name])),
+    [devices.data, directory.data],
   );
   // 家庭档案（候选区 + 正式区记忆）——家庭 tab 用，成员抽屉与非人面板共享。
   const home = useAsync(() => listHomeEntries(homeId), [homeId], {
@@ -243,8 +245,9 @@ function MainApp() {
         // 网络断），不能让 HeroNow 拿 `scopeCameras.data ?? []` 退化成"账号下没
         // 相机"假态——cameras（PerceptionCamera 子集）可能仍有值,会让 hero 显
         // 空但状态条显"在看家"语义割裂,且没有 retry 入口。
-        // Scope cameras already establish camera presence; unrelated device properties must not block preview.
-        const err = persons.error ?? cameras.error ?? scopeCameras.error;
+        // Only wait for the directory when an empty scope needs disambiguation.
+        const needDirectory = scopeCameras.data?.length === 0;
+        const err = persons.error ?? cameras.error ?? scopeCameras.error ?? (needDirectory ? directory.error : undefined);
         if (err) {
           return (
             <TabPanelError
@@ -253,12 +256,12 @@ function MainApp() {
                 persons.reload();
                 cameras.reload();
                 scopeCameras.reload();
-                devices.reload();
+                directory.reload();
               }}
             />
           );
         }
-        if (!persons.data || !cameras.data || !scopeCameras.data) {
+        if (!persons.data || !cameras.data || !scopeCameras.data || (needDirectory && !directory.data)) {
           return <TabPanelLoading text={t("app.tabHomeLoading")} />;
         }
         return (
@@ -268,7 +271,7 @@ function MainApp() {
               pets={pets.data}
               petsEnabled={features.data?.petRecognition ?? false}
               scopeCameras={scopeCameras.data}
-              miotHasCamera={scopeCameras.data.length > 0}
+              miotHasCamera={scopeCameras.data.length > 0 || !!directory.data?.some((d) => d.category === "camera")}
               miotAuthDegraded={
                 status.data ? miotTone(status.data.miot) === "degraded" : false
               }

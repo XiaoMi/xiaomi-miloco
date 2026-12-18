@@ -328,6 +328,11 @@ export async function updateRuleQuery(
 }
 
 // ── 设备 ──────────────────────────────────────────────────
+export async function listDeviceDirectory(homeId?: HomeId) {
+  if (!isPrimary(homeId)) return [];
+  return impl.realDeviceDirectory();
+}
+
 export async function listDevices(homeId?: HomeId, onDirectory?: (devices: Device[]) => void): Promise<Device[]> {
   if (!isPrimary(homeId)) return [];
   return impl.realListDevices(onDirectory);
