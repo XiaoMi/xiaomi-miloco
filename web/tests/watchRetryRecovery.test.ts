@@ -87,6 +87,15 @@ describe("temporary camera stream recovery", () => {
     vi.advanceTimersByTime(1000);
     expect(page.sockets).toHaveLength(2);
   });
+  it.each([1011, 1012, 1013, 1014])("keeps service close details for %i", code => {
+    const page = boot();
+    page.sockets[0].open();
+    page.sockets[0].emit("close", { code, reason: "service busy" });
+    expect(page.get("state").textContent).toContain("service busy");
+    expect(page.get("state").textContent).not.toContain("画面");
+    vi.advanceTimersByTime(1000);
+    expect(page.sockets).toHaveLength(2);
+  });
   it("backs off across successful handshakes without frames", () => {
     const { sockets } = boot();
     for (const delay of [1000, 2000, 4000, 8000, 16000, 30000]) {

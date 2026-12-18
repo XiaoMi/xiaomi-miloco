@@ -83,6 +83,7 @@ const I18N = {
   zh: {
     camPlaceholder: "加载摄像头列表中…",
     reconnect: "重连",
+    serviceRetry: (s, detail) => `服务连接中断（${detail}），${s} 秒后重试…`,
     connectRetry: (s) => `无法连接服务，请检查网络或重新打开页面刷新授权；${s} 秒后重试…`,
     streamWaiting: "暂未收到摄像头画面，等待恢复…",
     streamRetry: (s) => `暂未收到画面，${s} 秒后自动重连…`,
@@ -124,6 +125,7 @@ const I18N = {
   en: {
     camPlaceholder: "Loading camera list…",
     reconnect: "Reconnect",
+    serviceRetry: (s, detail) => `Service disconnected (${detail}). Retrying in ${s}s…`,
     connectRetry: (s) => `Cannot connect; check network or reopen this page to refresh authorization. Retrying in ${s}s…`,
     streamWaiting: "No camera frames yet; waiting for recovery…",
     streamRetry: (s) => `No camera frames; retrying in ${s}s…`,
@@ -450,11 +452,11 @@ function connect() {
   beginConnection();
 }
 
-function scheduleReconnect(key = "streamRetry") {
+function scheduleReconnect(key = "streamRetry", detail = "") {
   if (!pageActive || retryTimer !== null) return;
   const delay = Math.min(30000, 1000 * 2 ** Math.min(retryAttempt++, 5));
   $("loading")?.classList.remove("hidden");
-  setState(t(key, Math.ceil(delay / 1000)), true);
+  setState(t(key, Math.ceil(delay / 1000), detail), true);
   retryTimer = setTimeout(() => {
     retryTimer = null;
     if (pageActive) beginConnection();
@@ -511,7 +513,13 @@ function beginConnection() {
     // Retry only this known transient error, or transient transport close codes.
     if (retryCameraError || (!serverWillClose &&
         [1001, 1005, 1006, 1011, 1012, 1013, 1014].includes(ev.code))) {
-      scheduleReconnect(wsOpened ? "streamRetry" : "connectRetry");
+      if (retryCameraError) {
+        scheduleReconnect("streamRetry");
+      } else if (ev.code >= 1011 && ev.code <= 1014) {
+        scheduleReconnect("serviceRetry", ev.reason || String(ev.code));
+      } else {
+        scheduleReconnect(wsOpened ? "streamRetry" : "connectRetry");
+      }
     }
   }, { signal: sig });
   thisWs.addEventListener("error", () => {
