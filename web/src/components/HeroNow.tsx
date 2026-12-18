@@ -1,3 +1,4 @@
+import { splitCameras } from "@/lib/splitCameras";
 /**
  * 「家里此刻」Hero 区（v3 Mi Console 视觉）
  *
@@ -67,7 +68,7 @@ interface Props {
   /** 米家授权是否已失效——失效时空态要说清真实原因，别引导住户去开开关。 */
   miotAuthDegraded?: boolean;
   /** 最多投喂给 miloco 的摄像头数(后端 MAX_ENABLED_CAMERAS，经 /api/miot/status 下发)。
-   *  上区展示数受 connected 自然约束，此值只用于下区「启用」按钮的满额置灰判断。 */
+   *  上区展示启用的通道，此值只用于下区「启用」按钮的满额置灰判断。 */
   maxStreamCams: number;
   /** undefined → chip 渲染成 div(无 hover/点击反馈),概览页用 */
   onPersonClick?: (p: Person) => void;
@@ -117,27 +118,11 @@ export function HeroNow({
 }: Props) {
   const { t } = useTranslation();
   const sorted = sortPersons(persons);
-  // 上区 = miloco **当前真正在投喂视频** 的相机。判据用后端权威字段 `connected`
-  // (= MiotService._connected_camera_dids() = 感知 camera_adapter.get_connected_devices()，
-  // 即真正建连、在喂解码帧给感知的那几路)，而不是 `inUse`(只是 KV 里的"想启用"意图——
-  // 启用了但 LAN 拉不起来时 inUse=true 却没真投喂)。再 **按 (did, channel) 稳定排序**:
-  // toggle 某路时其余卡 key+DOM 位置不变，React 复用其 iframe，不会连带把其它路的 watch
-  // 流断开重连。其余相机(未投喂:未启用 / 启用中未连上 / 超出上限)进下区「无流」横向列表。
-  const { streamingCams, benchCams } = useMemo(() => {
-    // 多通道相机两条记录 did 相同，需按 channel 二级排序 + 用 (did, channel) 复合键
-    // 判定归属，否则同名两行会互相顶掉（同一 did 只留一条）。
-    const key = (c: ScopeCamera) => `${c.did}|${c.channel}`;
-    const byDidChannel = (a: ScopeCamera, b: ScopeCamera) => {
-      if (a.did !== b.did) return a.did < b.did ? -1 : 1;
-      return a.channel - b.channel;
-    };
-    const sorted = [...scopeCameras].sort(byDidChannel);
-    // Keep selected streams mounted while the decoder subscription reconnects.
-    const streaming = sorted.filter((c) => c.inUse);
-    const sset = new Set(streaming.map(key));
-    const bench = sorted.filter((c) => !sset.has(key(c)));
-    return { streamingCams: streaming, benchCams: bench };
-  }, [scopeCameras]);
+  // 按启用状态分区，连接恢复期间保留同一通道的播放器。
+  const { streamingCams, benchCams } = useMemo(
+    () => splitCameras(scopeCameras),
+    [scopeCameras],
+  );
   // 今日 token 用量小入口（omni 计费）
   const todayUsage = useAsync<UsageStats>(
     () => getUsageStats("today"),
@@ -919,7 +904,7 @@ interface CamCardProps {
   onEditPrompt: () => void;
 }
 
-// 上区卡只渲染「正在投喂 miloco（connected）」的相机——必然是活流，无需蒙层。
+// 上区保留启用但尚未连接的通道，连接状态单独显示。
 // 全拆:每路一张卡(一个画面 + 该路自己的投喂开关);多摄名字/画面角标「通道 N」区分镜头,
 // 拾音只在有 mic 的通道显示。房间贴名字(相机级)。
 function CamCardWithToggle({
@@ -938,6 +923,7 @@ function CamCardWithToggle({
     <div className="snap-start shrink-0 w-[min(280px,85vw)]">
       <div className="relative">
         <LivePlayerPlaceholder
+          connected={cam.connected}
           cameraName={cam.name}
           roomName={cam.roomName}
           cameraDid={cam.did}
@@ -971,17 +957,11 @@ function CamCardWithToggle({
           />
         </div>
       </div>
+      {!cam.connected && <ChannelStateDots cam={cam} />}
       {/* 跨网段 + 探测可达 + 拉流一直连不上 —— 给可执行的两个方向，而不是让住户干等
           一个永远连不上的"连接中"（见 backend list_cameras_with_state 的 stream_error）。
 
-          必须挂在**上区**：接口的 ``connected`` 取自感知适配器有没有解码订阅，而
-          ``stream_error`` 的前提是**原生** camera_status 尚未 CONNECTED —— 两者不是
-          同一个概念。而 stream_nat_blocked 要成立就需要有连接起始时间戳，那个时间戳
-          在原生会话管理器创建时就已播种（不依赖状态回调，见 client.py refresh_cameras
-          创建分支）；管理器一在，解码订阅必然成功 ⇒ 接口 connected=true ⇒ 这台相机
-          一定落在上区。所以只挂下区的 BenchCamItem 时这条提示永远不渲染（下区那两类
-          相机压根没有管理器，stream_error 恒为 None）。下区也保留一份：
-          自愈重连断开与下轮重连之间那一瞬相机会短暂落到下区。 */}
+          启用中的相机在重连时仍留在上区，跨网段错误单独展示。 */}
       {cam.streamError === "cross_subnet_nat" && (
         <p className="mt-1 text-caption text-warning">
           {t("hero.streamErrorCrossSubnetNat")}
