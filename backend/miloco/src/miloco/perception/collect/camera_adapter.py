@@ -21,6 +21,7 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass, field
+from itertools import count
 from typing import TYPE_CHECKING, Callable
 
 from miot.types import MIoTCameraInfo
@@ -35,6 +36,7 @@ from miloco.perception.collect.stream_buffer import (
     StreamFragment,
 )
 from miloco.perception.schema import (
+    CameraConnection,
     DecodedAudioFrame,
     DecodedVideoFrame,
     DeviceData,
@@ -84,6 +86,7 @@ DEFAULT_AUDIO_CHANNEL = 0
 
 # 合成 did 的通道后缀分隔符：``{physical_did}:ch{n}``。
 _CHANNEL_SEP = ":ch"
+_CONNECTION_GENERATIONS = count(1)
 
 
 def split_channel_did(did: str) -> tuple[str, int]:
@@ -122,6 +125,7 @@ class _CameraDeviceState:
     # 订阅完成时刻的 monotonic wall_ms。首帧未到（last_video_frame_ms == 0）时
     # 替代它参与静默判定，给「等首帧」一个上界，见 _FIRST_FRAME_THRESHOLD_MS。
     connected_at_ms: int = 0
+    generation: int = field(default_factory=lambda: next(_CONNECTION_GENERATIONS), init=False)
 
 
 class CameraDeviceAdapter(BaseDeviceAdapter):
@@ -149,7 +153,10 @@ class CameraDeviceAdapter(BaseDeviceAdapter):
         require_lan: bool = True,
         cap: bool = True,
     ) -> dict[str, PerceptionDevice]:
-        if not self._miot_proxy.is_authenticated:
+        # 判「可用」而非「存在」：授权被云端永久拒绝后，拉相机列表这一步本身就会
+        # 401，拿不到列表就没有相机可感知。与其让感知空转到访问令牌自然到期，
+        # 不如当场停下并告知住户重新授权。瞬时故障不走这条——见 is_operational。
+        if not self._miot_proxy.is_operational:
             return {}
         return self._filter_cameras_from_all(
             all_devices if all_devices else await self._miot_proxy.get_cameras(),
@@ -249,7 +256,9 @@ class CameraDeviceAdapter(BaseDeviceAdapter):
         ``online_only`` / ``require_lan`` / ``cap`` 同理也是透传生效的——基类
         重算保留集用的 ``require_lan=False, cap=False`` 正是这条不变量的实现。）
         """
-        if all_devices is None and self._miot_proxy.is_authenticated:
+        # 判据用「能不能用」而不是「有没有绑」：凭据还在、但云端已经拒绝续期时，
+        # 拉相机列表必然 401，接着按空集把已连相机全断开——那正是本轮要停下的场景。
+        if all_devices is None and self._miot_proxy.is_operational:
             await self._check_stalled_cameras()
             try:
                 # 判据用**严格门**（require_lan 默认 True，与 refresh_cameras 建销
@@ -513,6 +522,8 @@ class CameraDeviceAdapter(BaseDeviceAdapter):
         state = self._devices.pop(did, None)
         if not state:
             return
+        if self._on_window_ready is not None:
+            self._on_window_ready()
 
         # did 是合成 did（多通道带 ``:ch{n}``）；SDK 停流用物理 did + 通道号。
         physical_did, channel = split_channel_did(did)
@@ -535,12 +546,28 @@ class CameraDeviceAdapter(BaseDeviceAdapter):
 
         state.sync_buffer.clear()
 
+    def ready_connections(self) -> list[CameraConnection]:
+        return [
+            CameraConnection(did, state.generation)
+            for did, state in self._devices.items()
+            if state.sync_buffer.ready_count
+        ]
+
+    def is_current_connection(self, connection: CameraConnection) -> bool:
+        state = self._devices.get(connection.did)
+        return state is not None and state.generation == connection.generation
+
+    def take_ready_window(self, connection: CameraConnection) -> DeviceData | None:
+        if not self.is_current_connection(connection):
+            return None
+        return self.collect(connection.did)
+
     def collect(self, did: str, *, drain: bool = True) -> DeviceData | None:
         """Collect multimodal data from the device's sync buffer.
 
         Args:
             did: Device ID to collect from.
-            drain: If True (realtime), pop the oldest ready window.
+            drain: If True (realtime), pop the newest ready window.
                    If False (active query), peek all buffered data.
         """
         state = self._devices.get(did)
@@ -564,6 +591,9 @@ class CameraDeviceAdapter(BaseDeviceAdapter):
                 overflow_count=ovf_cnt,
                 max_buffer_depth=max_depth,
                 last_overflow_action=last_action,
+                last_drain_observed_at=ready.last_drain_observed_at,
+                last_drain_ready_depth_before=ready.last_drain_ready_depth_before,
+                last_drain_ready_depth_after=ready.last_drain_ready_depth_after,
             )
         else:
             collect_ms = get_settings().perception.collect.window_size * 1000
@@ -634,6 +664,9 @@ class CameraDeviceAdapter(BaseDeviceAdapter):
         overflow_count: int = 0,
         max_buffer_depth: int = 0,
         last_overflow_action: str | None = None,
+        last_drain_observed_at: int | None = None,
+        last_drain_ready_depth_before: int | None = None,
+        last_drain_ready_depth_after: int | None = None,
     ) -> DeviceData | None:
         """Build DeviceData from decoded frame track fragments.
 
@@ -680,6 +713,9 @@ class CameraDeviceAdapter(BaseDeviceAdapter):
             overflow_count=overflow_count,
             max_buffer_depth=max_buffer_depth,
             last_overflow_action=last_overflow_action,
+            last_drain_observed_at=last_drain_observed_at,
+            last_drain_ready_depth_before=last_drain_ready_depth_before,
+            last_drain_ready_depth_after=last_drain_ready_depth_after,
         )
 
     def get_connected_devices(self) -> dict[str, PerceptionDevice]:

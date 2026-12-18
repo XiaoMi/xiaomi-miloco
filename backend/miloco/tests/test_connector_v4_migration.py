@@ -22,7 +22,12 @@ import json
 import sqlite3
 
 import pytest
+from miloco.database.connector import _DB_SCHEMA_VERSION
 
+# 下面几处断言的是"迁移跑到位的最终版本号"。对着常量断言而不是写死数字:这几个测试
+# 真正钉的是列存活 / 脏数据不中断 / 幂等,版本号只是脚手架,每升一级都要回来改一遍
+# 数字属于白噪声(本次 v4→v5 就漏改了四条)。要钉"某一级新增了什么列"请用
+# _SCHEMA_VERSION_MARKERS 的形状测试,不要退回写死数字。
 _V2_RULE_COLUMNS = [
     "id",
     "name",
@@ -200,7 +205,7 @@ def test_all_v2_columns_survive(v2_db):
     cols = {r[1] for r in conn.execute("PRAGMA table_info(rule)")}
     assert set(_V2_RULE_COLUMNS) <= cols
     assert {"direction", "condition_dnf"} <= cols
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == _DB_SCHEMA_VERSION
     conn.close()
 
 
@@ -297,7 +302,7 @@ def test_broken_condition_json_does_not_abort_migration(v2_db):
     _migrate(v2_db)
 
     conn = _raw(v2_db)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == _DB_SCHEMA_VERSION
     dnf = json.loads(
         conn.execute("SELECT condition_dnf FROM rule WHERE id='r1'").fetchone()[0]
     )
@@ -613,11 +618,11 @@ def test_on_target_creates_milestone_rule(v2_db):
     conn.close()
 
 
-def test_milestone_legacy_condition_uses_unreachable_did(v2_db):
-    """补建的 milestone rule 在旧 condition 列上填一个不存在的 did。
+def test_milestone_legacy_condition_has_no_device(v2_db):
+    """补建的 milestone rule 在旧 condition 列上不填设备。
 
-    阶段 A 不删列, 万一退回旧代码, 旧代码只认 perceive_device_ids —— 留空会让
-    它把"累计达标"当视觉 query 塞进每台摄像头的 prompt。
+    达标不看摄像头。收口之后感知先按 resolved_source_type 过滤，这条 rule 根本
+    不进那个循环，那一列填什么都不影响它 —— 填一个假 did 只会误导下一个人。
     """
     _seed(
         v2_db,
@@ -634,7 +639,7 @@ def test_milestone_legacy_condition_uses_unreachable_did(v2_db):
         "SELECT condition FROM rule WHERE task_id='t1' AND direction='milestone'"
     ).fetchone()
     legacy = json.loads(milestone["condition"])
-    assert legacy["perceive_device_ids"] == ["__milestone_no_camera__"]
+    assert legacy["perceive_device_ids"] == []
     conn.close()
 
 
@@ -821,16 +826,19 @@ def test_a_v2_db_whose_version_number_was_lost_still_migrates(v2_db):
     光看"有没有 task_link"会把它判成当前基线: task_link 早在 v1→v2 就删了。钉死
     之后 v3→v4 永远不跑, 版本号说是最新而新列一个都没有。
     """
-    _seed(v2_db, lambda c: (
-        _add_task(c, "t1"),
-        _add_rule(c, "r1", "t1", mode="state", on_enter_desc="进来了"),
-        c.execute("PRAGMA user_version = 0"),
-    ))
+    _seed(
+        v2_db,
+        lambda c: (
+            _add_task(c, "t1"),
+            _add_rule(c, "r1", "t1", mode="state", on_enter_desc="进来了"),
+            c.execute("PRAGMA user_version = 0"),
+        ),
+    )
 
     _migrate(v2_db)
 
     conn = _raw(v2_db)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == _DB_SCHEMA_VERSION
     rule_columns = {r["name"] for r in conn.execute("PRAGMA table_info(rule)")}
     task_columns = {r["name"] for r in conn.execute("PRAGMA table_info(task)")}
     assert "direction" in rule_columns
@@ -839,14 +847,15 @@ def test_a_v2_db_whose_version_number_was_lost_still_migrates(v2_db):
     assert conn.execute("SELECT direction FROM rule WHERE id='r1'").fetchone()[0] == (
         "session"
     )
-    assert conn.execute(
-        "SELECT on_enter_desc FROM task WHERE task_id='t1'"
-    ).fetchone()[0] == "进来了"
+    assert (
+        conn.execute("SELECT on_enter_desc FROM task WHERE task_id='t1'").fetchone()[0]
+        == "进来了"
+    )
     conn.close()
 
 
 def test_a_v4_db_whose_version_number_was_lost_is_not_migrated_again(v2_db):
-    """已经是 v4 形态的库, 版本号丢了要认成 v4, 不能退回 v2 重跑一遍。
+    """已经是当前形态的库, 版本号丢了要认成当前级, 不能退回 v2 重跑一遍。
 
     退回重跑会把 direction 按 mode 重算 —— 存量里 exit 型的 mode 是 event, 重算
     等于把它打回 enter, 出路径静默消失。
@@ -858,7 +867,7 @@ def test_a_v4_db_whose_version_number_was_lost_is_not_migrated_again(v2_db):
         "INSERT INTO rule (id, name, task_id, mode, direction, lifecycle, enabled, "
         "condition, actions, action_descriptions, created_at, updated_at) "
         "VALUES ('r_exit', 'r_exit', 't1', 'event', 'exit', 'permanent', 1, "
-        "'{\"perceive_device_ids\":[],\"query\":\"q\"}', '[]', '[\"走了\"]', 0, 0)"
+        '\'{"perceive_device_ids":[],"query":"q"}\', \'[]\', \'["走了"]\', 0, 0)'
     )
     conn.execute("PRAGMA user_version = 0")
     conn.commit()
@@ -870,10 +879,11 @@ def test_a_v4_db_whose_version_number_was_lost_is_not_migrated_again(v2_db):
     _migrate(v2_db)
 
     conn = _raw(v2_db)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
-    assert conn.execute(
-        "SELECT direction FROM rule WHERE id='r_exit'"
-    ).fetchone()[0] == "exit"
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == _DB_SCHEMA_VERSION
+    assert (
+        conn.execute("SELECT direction FROM rule WHERE id='r_exit'").fetchone()[0]
+        == "exit"
+    )
     conn.close()
 
 
@@ -887,11 +897,10 @@ def _shape_only_db(tmp_path, tables: dict[str, list[str]]):
 
 
 def test_a_v3_shaped_db_is_detected_as_v3_not_v2(tmp_path):
-    """v3 库 (只有 token_usage.base_url) 要认成 3 —— 认成 2 就会把 v2→v3 再跑一遍。
+    """v3 库 (token_usage 与 token_usage_daily 都带 base_url) 要认成 3。
 
-    每加一级迁移都要在 _SCHEMA_VERSION_MARKERS 里补一行, 漏了就退到上一级重跑。
-    这条钉的是 v3 那一行在不在, 不是整条链跑不跑得动: 从启动路径看两种判定的终态
-    一样 (v2→v3 幂等), 分不开对错, 所以直接断识别函数的返回值。
+    认成 2 就会把 v2→v3 再跑一遍。v3 那一级动过两张表, 两张都得是 marker ——
+    只列 token_usage 的话, 只改了一半的库会被认成 v3 而跳过日表重建。
     """
     from miloco.database.connector import _detect_schema_version
 
@@ -901,6 +910,7 @@ def test_a_v3_shaped_db_is_detected_as_v3_not_v2(tmp_path):
             "rule": ["id", "mode"],
             "task": ["task_id", "status"],
             "token_usage": ["model", "base_url"],
+            "token_usage_daily": ["date", "model", "base_url", "type"],
         },
     )
     assert _detect_schema_version(conn) == 3
@@ -937,3 +947,196 @@ def test_a_v4_shaped_db_is_detected_as_v4(tmp_path):
     )
     assert _detect_schema_version(conn) == 4
     conn.close()
+
+
+# ── 旧 condition → DNF 的反推（迁移侧那层包装）────────────────────────
+
+
+def test_a_half_dirty_condition_keeps_the_field_that_is_fine():
+    """一个字段的脏值不能带走另一个。
+
+    存量脏数据在迁移里的处置是降级而不是抛，但降级要逐字段：设备列表是个字符串时
+    query 还是好的，整条降级会把它一起丢掉，而这条 rule 的 DNF 从此与 condition 列
+    对不上——之后任何一次全量 PUT 都会被 omni 一致性校验拒。
+    """
+    from miloco.database.connector import _condition_to_dnf
+
+    raw = json.dumps({"perceive_device_ids": "cam1", "query": "有人经过"})
+
+    item = json.loads(_condition_to_dnf(raw))["any_of"][0][0]
+
+    assert item["spec"] == {"perceive_device_ids": [], "query": "有人经过"}
+
+
+def test_a_non_string_query_does_not_take_the_device_list_with_it():
+    from miloco.database.connector import _condition_to_dnf
+
+    raw = json.dumps({"perceive_device_ids": ["cam1"], "query": 123})
+
+    item = json.loads(_condition_to_dnf(raw))["any_of"][0][0]
+
+    assert item["spec"] == {"perceive_device_ids": ["cam1"], "query": ""}
+
+
+def test_a_completely_unparsable_condition_degrades_to_an_empty_omni_item():
+    """完全脏（非 JSON）仍然降级、不抛 —— 存量脏数据不能卡住启动。"""
+    from miloco.database.connector import _condition_to_dnf
+
+    item = json.loads(_condition_to_dnf("not json at all"))["any_of"][0][0]
+
+    assert item["source_type"] == "omni"
+    assert item["spec"] == {"perceive_device_ids": [], "query": ""}
+
+
+def test_freshly_backfilled_table_is_not_version_evidence(tmp_path):
+    """兜底建刚造出来的表不能当版本证据。
+
+    兜底建一律按**当前** schema 建表, 于是它新建的表天然长着最高一级的 marker 列。
+    老库 + 缺表兜底建因此会被"自证"成最新版: 迁移整段跳过、user_version 却写成最新,
+    中间几级的列一个没补 —— 之后哪个请求先读到没补的列就在那儿炸。所以忽略集里的表
+    自己那一份 marker 不作数。
+
+    这里被滤掉的就是最高一级的全部证据, 于是退到下一级 —— 注意退级只发生在**该级
+    证据全部来自兜底新建的表**时; 该级只要还有一张老表能验, 就按那张老表判(见
+    test_backfilled_table_does_not_hide_the_levels_other_evidence)。
+    """
+    from miloco.database.connector import _detect_schema_version
+
+    # v2 形态 + 刚被兜底建出来的 on_demand_log(当前 schema, 带 v5 三列)
+    conn = _shape_only_db(
+        tmp_path,
+        {
+            "rule": ["id", "mode"],
+            "task": ["task_id", "status"],
+            "token_usage": ["model"],
+            "on_demand_log": [
+                "id",
+                "visual_artifact_kind",
+                "image_frame_counts",
+                "has_audio_artifact",
+            ],
+        },
+    )
+    # 不排除时确实会被自证成最新版 —— 这就是要防的错判
+    assert _detect_schema_version(conn) == 5
+    assert (
+        _detect_schema_version(conn, ignore_tables=frozenset({"on_demand_log"})) == 2
+    )
+    conn.close()
+
+
+def test_backfilled_table_does_not_hide_the_levels_other_evidence(tmp_path):
+    """兜底新建的表只让**自己**那份 marker 失效, 不能把整级抹掉。
+
+    "task 缺表被兜底新建 + rule 是已迁到 v4 的老表": 整级跳过会判成 v3, 于是
+    v3→v4 重跑 —— 那一步对每条 rule 无条件按 mode 重算 direction, 存量 exit 型
+    rule(mode=event)被打回 enter, 用户配的"离开时提醒"静默消失。只滤掉被兜底建的
+    那张表的 marker, 这一级还能靠 rule.direction 认出来。
+    """
+    from miloco.database.connector import _detect_schema_version
+
+    conn = _shape_only_db(
+        tmp_path,
+        {
+            # rule 已是 v4 形态(带 direction), task 是刚兜底建出来的
+            "rule": ["id", "mode", "direction", "condition_dnf"],
+            "task": ["task_id", "status", "on_target_actions"],
+            "token_usage": ["model", "base_url"],
+            "token_usage_daily": ["model", "base_url", "type"],
+        },
+    )
+    assert _detect_schema_version(conn, ignore_tables=frozenset({"task"})) == 4, (
+        "忽略了 task 就把 v4 整级抹掉 → 判成 v3 → v3→v4 重跑改写 direction"
+    )
+    conn.close()
+
+
+def test_a_half_migrated_v3_db_falls_back_and_reruns(tmp_path):
+    """v2→v3 只迁了一半的库必须退回 v2 重跑 —— token_usage 一张当证据会漏判成 v3。
+
+    这是 token_usage_daily 必须进 v3 marker 的唯一分水岭: token_usage 已迁
+    (base_url 在)、日表没迁(仍是三列主键)。只列 token_usage 时该级全中 → 判 3 →
+    日表重建整段跳过, 而 user_version 随即写成 3; 之后 rollup 的
+    ON CONFLICT(date, model, base_url, type) 对不上三列主键, 要等运行期写日表才炸。
+    """
+    from miloco.database.connector import _detect_schema_version
+
+    conn = _shape_only_db(
+        tmp_path,
+        {
+            "rule": ["id", "mode"],
+            "task": ["task_id", "status"],
+            "token_usage": ["model", "base_url"],  # 已迁
+            "token_usage_daily": ["date", "model", "type"],  # 没迁, 三列主键
+        },
+    )
+    assert _detect_schema_version(conn) == 2, (
+        "日表没 base_url 就该退回 v2 重跑 v2→v3, 不能因为 token_usage 已迁就认成 v3"
+    )
+    conn.close()
+
+
+def test_a_level_whose_evidence_is_all_filtered_falls_through(tmp_path):
+    """某级证据被忽略集滤空后退到**下级**, 而不是就此认定该级通过。
+
+    "token_usage 缺表被兜底新建(进忽略集) + token_usage_daily 是没迁过的老表":
+    滤完 v3 这一级的证据是空的, 于是继续往下判。rule/task 都是 v2 形态、v4 那级也
+    不成立, 最终退回 2 把 v2→v3 重跑一遍, 日表照样重建。若这里不是 continue 而是
+    直接返回 3, 日表就带着三列主键被留下了。
+    """
+    from miloco.database.connector import _detect_schema_version
+
+    conn = _shape_only_db(
+        tmp_path,
+        {
+            "rule": ["id", "mode"],
+            "task": ["task_id", "status"],
+            "token_usage": ["model", "base_url"],  # 刚兜底建出来的
+            "token_usage_daily": ["date", "model", "type"],  # 还是 v2 的三列主键
+        },
+    )
+    assert _detect_schema_version(conn, ignore_tables=frozenset({"token_usage"})) == 2, (
+        "v3 证据滤空后要退到下级判, 不能就此认成 v3 把日表留下"
+    )
+    conn.close()
+
+
+def test_a_v6_shaped_db_is_detected_as_v6(tmp_path):
+    from miloco.database.connector import _detect_schema_version
+
+    conn = _shape_only_db(
+        tmp_path,
+        {
+            "task": [
+                "on_enter_execution_mode",
+                "on_exit_execution_mode",
+                "on_target_execution_mode",
+            ]
+        },
+    )
+    try:
+        assert _detect_schema_version(conn) == 6
+    finally:
+        conn.close()
+
+
+def test_a_v5_shaped_db_without_the_mode_columns_is_detected_as_v5(tmp_path):
+    """v6 的 marker 要三列全中；v5 库不能被误认成 v6、跳过加列。"""
+    from miloco.database.connector import _detect_schema_version
+
+    conn = _shape_only_db(
+        tmp_path,
+        {
+            "task": ["on_target_actions"],
+            "rule": ["direction"],
+            "on_demand_log": [
+                "visual_artifact_kind",
+                "image_frame_counts",
+                "has_audio_artifact",
+            ],
+        },
+    )
+    try:
+        assert _detect_schema_version(conn) == 5
+    finally:
+        conn.close()

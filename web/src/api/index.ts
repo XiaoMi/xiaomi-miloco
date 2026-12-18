@@ -7,8 +7,11 @@
  */
 
 import * as realImpl from "./real";
+import type { BackendPropSpec, TaskDeviceMeta } from "./real";
 import { apiFetch } from "./client";
+import { decodeGraphResponse } from "@/lib/graphDecode";
 import type {
+  ActionExecutionMode,
   ActivityEvent,
   Device,
   EventCropMeta,
@@ -19,6 +22,7 @@ import type {
   ProcSeries,
   MemorySeries,
   MemorySnapshot,
+  MiotAuthorizeResult,
   MonitorMeta,
   PerceptionCamera,
   PerfBucket,
@@ -51,8 +55,11 @@ import type {
   OmniModelsResult,
   UpgradeCheck,
   UpgradeStatus,
+  GraphProtocolWarning,
+  GraphResponse,
 } from "@/lib/types";
 export type { ScopeHome };
+export type { BackendPropSpec };
 
 const impl: typeof realImpl = realImpl;
 
@@ -70,7 +77,7 @@ export async function bindMiot(): Promise<{ oauthUrl: string }> {
 export async function authorizeMiot(
   code: string,
   state: string,
-): Promise<void> {
+): Promise<MiotAuthorizeResult> {
   return impl.realAuthorizeMiot(code, state);
 }
 
@@ -304,6 +311,14 @@ export async function updateTaskDescription(
   return impl.realUpdateTaskDescription(taskId, description);
 }
 
+// 改某个动作槽的执行方式；进入 / 退出 / 达标各自独立。
+export async function updateTaskExecutionModes(
+  taskId: string,
+  modes: Partial<Record<"enter" | "exit" | "target", ActionExecutionMode>>,
+): Promise<void> {
+  return impl.realUpdateTaskExecutionModes(taskId, modes);
+}
+
 // 改驱动规则的触发条件文本（任务详情里就地编辑）。
 export async function updateRuleQuery(
   ruleId: string,
@@ -316,6 +331,24 @@ export async function updateRuleQuery(
 export async function listDevices(homeId?: HomeId): Promise<Device[]> {
   if (!isPrimary(homeId)) return [];
   return impl.realListDevices();
+}
+
+/** did → 该设备的 spec 表。日志页把台账里的 iid 翻成人话用。
+ *  与设备控制页共用同一个 /api/miot/home 取数与缓存，不额外拉每台设备的状态。 */
+export async function listDeviceSpecs(
+  homeId?: HomeId,
+): Promise<Map<string, Record<string, BackendPropSpec>>> {
+  if (!isPrimary(homeId)) return new Map();
+  return impl.realDeviceSpecs();
+}
+
+/** did → 名字 / 房间 / spec，附带场景表。任务详情把动作翻成人话用。
+ *  与 listDeviceSpecs 走同一个 /api/miot/home 取数与缓存，不拉每台设备的状态。 */
+export async function listDeviceMeta(
+  homeId?: HomeId,
+): Promise<{ devices: TaskDeviceMeta[]; scenes: Scene[] }> {
+  if (!isPrimary(homeId)) return { devices: [], scenes: [] };
+  return impl.realListDeviceMeta();
 }
 
 export async function controlDeviceProp(
@@ -337,9 +370,11 @@ export async function triggerScene(id: string): Promise<void> {
 }
 
 // ── 活动 ──────────────────────────────────────────────────
+/** `opts.eventId` = 按主键单查一条事件(反查动作的宿主事件),命中即不看时间窗——
+ *  要反查的场景正是「这条事件已经翻出当前窗口了」。查不到返回空数组。 */
 export async function listActivity(
   homeId?: HomeId,
-  opts?: { since?: number; before?: number; limit?: number; offset?: number },
+  opts?: { since?: number; before?: number; limit?: number; offset?: number; eventId?: string },
 ): Promise<ActivityEvent[]> {
   if (!isPrimary(homeId)) return [];
   return impl.realListActivity(opts);
@@ -353,6 +388,15 @@ export function eventClipUrl(event_id: string, device_id: string): string {
 /** 事件全景参考帧 ref.jpg URL(仅 Smart Crop 事件有,先看 event.has_ref). */
 export function eventRefUrl(event_id: string, device_id: string): string {
   return impl.realEventRefUrl(event_id, device_id);
+}
+
+/** 图片模式主画面 JPEG URL，frame_index 对应 canonical sequence 顺序。 */
+export function eventImageUrl(
+  event_id: string,
+  device_id: string,
+  frame_index: number,
+): string {
+  return impl.realEventImageUrl(event_id, device_id, frame_index);
 }
 
 /**
@@ -388,6 +432,14 @@ export async function listOnDemandLogs(
 
 export function onDemandClipUrl(logId: string, deviceId: string): string {
   return impl.realOnDemandClipUrl(logId, deviceId);
+}
+
+export function onDemandImageUrl(
+  logId: string,
+  deviceId: string,
+  frameIndex: number,
+): string {
+  return impl.realOnDemandImageUrl(logId, deviceId, frameIndex);
 }
 
 export async function submitOnDemandFeedback(
@@ -487,18 +539,13 @@ export async function revealDir(path: string): Promise<void> {
   return impl.realRevealDir(path);
 }
 
-// ── 让它休息 / 唤醒 ────────────────────────────────────────
-// backend 当前只有 stop/start 两态，永久暂停直到手动唤醒，不支持定时恢复。
-// 返回值 {resumesAt: null} 给 UI 留住"以后接定时恢复"的形状，但当前永远 null。
-// 若未来 backend 加 duration 支持，签名改成 pausePerception(opts?: {until?: Date})
-// 让调用方显式传入"暂停到某点"——比 number 形参更清楚语义。
-export async function pausePerception(): Promise<{ resumesAt: string | null }> {
-  await impl.realPausePerception();
-  return { resumesAt: null };
-}
-
+// ── 唤醒 / 重启 ────────────────────────────────────────────
 export async function resumePerception(): Promise<void> {
   return impl.realResumePerception();
+}
+
+export async function restartPerception(): Promise<boolean> {
+  return impl.realRestartPerception();
 }
 
 // ── 摄像头抓帧（占位 — 等 miloco 提供 snapshot 接口后实现）────
@@ -608,6 +655,21 @@ export async function dismissUpgrade(version: string): Promise<void> {
 
 // ── 性能 tab（observability）────────────────────────────
 // backend observability/router.py 不走 Normal 包装,直接返回原始 JSON。
+
+export interface PerceptionFlowResult {
+  graph: GraphResponse;
+  warnings: GraphProtocolWarning[];
+}
+
+export async function getPerceptionFlow(
+  deviceId?: string,
+): Promise<PerceptionFlowResult> {
+  const decoded = decodeGraphResponse(
+    await impl.realGetPerceptionFlow(deviceId),
+  );
+  if (!decoded.ok) throw new Error(decoded.error);
+  return { graph: decoded.graph, warnings: decoded.warnings };
+}
 
 const PERF_WINDOW_MS: Record<PerfWindow, number> = {
   "1h": 60 * 60_000,
@@ -758,11 +820,19 @@ export async function getProcSeries(
 // ─── Perception Config ─────────────────────────────────────────────────
 
 export type MinSuggestionUrgency = "low" | "medium" | "high";
+export type OmniVisualInputMode = "video" | "image";
+export type PerceptionScheduleMode = "batch" | "per_camera";
 
 export interface PerceptionConfig {
   video_short_edge: number;
   omni_fps: number;
+  omni_fps_effective?: number | null;
+  omni_visual_input_mode: OmniVisualInputMode;
   window_size: number;
+  window_size_effective?: number | null;
+  schedule_mode?: PerceptionScheduleMode;
+  schedule_available?: boolean;
+  schedule_effective?: PerceptionScheduleMode;
   /** Smart Crop 用户开关(backend crop_enhance.user_enabled)。与 video_short_edge
    *  **正交**:裁不裁看这个,多清晰看分辨率档。老后端不返此字段 → undefined。 */
   smart_crop_enabled?: boolean;
@@ -795,7 +865,10 @@ export type UpdatePerceptionConfigResult = PerceptionConfig & {
 // smart_crop_available 从入参里 Omit 掉:它是发版级开关的只读投影,后端 PUT 也不收,
 // 在类型上挡住比让它静默被忽略更好。
 export async function updatePerceptionConfig(
-  input: Partial<Omit<PerceptionConfig, "smart_crop_available">>,
+  input: Partial<
+    Omit<PerceptionConfig,
+      "smart_crop_available" | "schedule_available" | "schedule_effective" | "window_size_effective" | "omni_fps_effective">
+  >,
 ): Promise<UpdatePerceptionConfigResult> {
   const r = await apiFetch<{ code: number; data: UpdatePerceptionConfigResult }>(
     "/api/admin/perception-config",

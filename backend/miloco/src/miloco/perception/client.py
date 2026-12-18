@@ -17,6 +17,7 @@ import json
 import logging
 import time
 import uuid
+from contextlib import AsyncExitStack
 from typing import TYPE_CHECKING
 
 from miloco.config import get_settings
@@ -42,6 +43,7 @@ from miloco.perception.snapshot_context import (
     ClipKind,
     OmniEventArtifacts,
     event_artifacts_scope,
+    get_event_artifacts,
 )
 from miloco.perception.types import (
     URGENCY_RANK,
@@ -69,6 +71,10 @@ def _publish_perception_event(event_type: str, source: str, payload: dict) -> No
     if client is None:
         return
     client.publish_event(event_type=event_type, source=source, payload=payload)
+
+
+def _can_publish(artifacts: OmniEventArtifacts | None) -> bool:
+    return artifacts is None or artifacts.can_publish()
 
 
 def _filter_suggestions_by_min_urgency(
@@ -117,10 +123,16 @@ def _log_dropped_suggestions(
 
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
+    from miloco.perception.inference_admission import InferenceAdmission
     from miloco.perception.types import BatchedSnapshot
-    from miloco.rule.schema import TriggerOutcome
+    from miloco.rule.schema import Rule, TriggerOutcome
 
 logger = logging.getLogger(__name__)
+
+# timing 供 observability traces 使用,对外副本(日志 / meaningful_events payload)不带。
+_EXCLUDE_TIMING = {"timing"}
 
 # 模块级强引用持有 _persist_meaningful_event 后台任务,防 asyncio 只持弱引用导致
 # 任务运行中被 GC 回收(CPython 文档明确警告).done_callback 在任务结束时自动 discard.
@@ -172,6 +184,24 @@ def _ms_since(start: float) -> float:
     return (time.monotonic() - start) * 1000
 
 
+def omni_rules_only(rules: list) -> list:
+    """只有 omni rule 参与视觉判定。收 ``Rule`` 对象，不收 ``model_dump()`` 的 dict。
+
+    **调用点必须排在 dump 之前**: ``resolved_source_type`` 是普通 ``@property``,
+    不进 dump。dump 之后按键取拿到的是 ``None`` —— 判 ``== "omni"`` 会把所有规则都
+    滤掉, 而回退成 omni 又会让 iot rule 进摄像头 prompt, 两个方向都错。
+
+    **不下沉到 ``get_effectively_enabled_rules``**: 那里还有 GET /rules 和 admin 两
+    个调用方, 它们要的是"全部启用的规则", 不是"感知要判的规则"。
+
+    过滤掉的 rule 也不会被"未命中喂 False"推退: 那条路遍历的是
+    ``result.device_rule_map``, 非 omni rule 根本不进那张表。
+    """
+    from miloco.rule.schema import OMNI_SOURCE_TYPE
+
+    return [r for r in rules if r.resolved_source_type == OMNI_SOURCE_TYPE]
+
+
 def _is_enter_rule(rule: dict) -> bool:
     """下发闸的方向判据。
 
@@ -189,8 +219,28 @@ def _is_enter_rule(rule: dict) -> bool:
     return getattr(mode, "value", mode) == RuleMode.EVENT.value
 
 
+def _direction_value(rule: dict) -> str:
+    raw = rule.get("direction")
+    if raw:
+        return getattr(raw, "value", raw)
+    return ""
+
+
+def _is_session_rule(rule: dict) -> bool:
+    from miloco.rule.schema import RuleDirection
+
+    return _direction_value(rule) == RuleDirection.SESSION.value
+
+
+def _is_guard_rule(rule: dict) -> bool:
+    from miloco.rule.schema import RuleDirection
+
+    return _direction_value(rule) == RuleDirection.GUARD.value
+
+
 def _filter_completed_event_rules(
     rules: list[dict],
+    guard_needed_task_ids: set[str] | frozenset[str] = frozenset(),
 ) -> tuple[list[dict], list[str]]:
     """剔除 event mode 中关联 task 当前活跃期 record 已「本周期达标」的 rule。
 
@@ -205,7 +255,8 @@ def _filter_completed_event_rules(
     源, 本来就不走摄像头。无 record 的 rule 保留（维持现状）。
 
     返回 (kept_rules, skipped_task_ids)。skipped_task_ids 按 task 去重后排序，
-    供调用方做去重打印。
+    供调用方做去重打印。``guard_needed_task_ids`` 来自全量规则：即使非 omni
+    进入规则不在感知列表里，对应 task 的 omni guard 仍不能被剔除。
     """
     event_task_ids = {
         r["task_id"] for r in rules if _is_enter_rule(r) and r.get("task_id")
@@ -231,6 +282,19 @@ def _filter_completed_event_rules(
             skipped.add(tid)
             continue
         kept.append(r)
+
+    kept_task_ids_with_entry = {
+        r.get("task_id")
+        for r in kept
+        if r.get("task_id") and (_is_enter_rule(r) or _is_session_rule(r))
+    }
+    kept = [
+        r
+        for r in kept
+        if not _is_guard_rule(r)
+        or r.get("task_id") in kept_task_ids_with_entry
+        or r.get("task_id") in guard_needed_task_ids
+    ]
     return kept, sorted(skipped)
 
 
@@ -270,16 +334,19 @@ class PerceptionEngineProxy:
     scene descriptions.
     """
 
-    def __init__(self):
-        # 基础状态初始化
+    def __init__(self, *, load_enabled_rules: Callable[[], Awaitable[list[Rule]]]):
+        self._load_enabled_rules = load_enabled_rules
         self.perception_engine: PerceptionEngine | None = None
         self._status: str = "not_initialized"
         self._status_message: str = ""
         self._last_captions: dict[str, str] = {}
         self._inference_worker: InferenceWorker | None = None
+        self._inference_admission: InferenceAdmission | None = None
         # 软停(stop_to_unconfigured)与在飞 perceive 互斥:teardown 必等当前推理完成,
         # 持锁期间进来的 perceive 在 if not ready 守卫处安全跳过 → 杜绝 use-after-close。
         self._engine_lock = asyncio.Lock()
+        self._camera_locks: dict[str, asyncio.Lock] = {}
+        self._camera_scheduling = False
 
         self._init_engine()
 
@@ -331,6 +398,8 @@ class PerceptionEngineProxy:
             self.perception_engine = self._create_engine(
                 engine_cfg, omni_kwargs, identity_kwargs, models_dir
             )
+            if self._camera_scheduling:
+                self.perception_engine.set_camera_scheduling(True)
             self._status = "ready"
             self._status_message = ""  # reinit 成功时清掉上一轮的 "未配置" 残留消息
             mon.set_lifecycle(NodeName.ENGINE, Lifecycle.READY)
@@ -428,6 +497,21 @@ class PerceptionEngineProxy:
         if state and state.lifecycle == Lifecycle.STOPPED and self.perception_engine is not None:
             mon.set_lifecycle(NodeName.ENGINE, Lifecycle.READY)
 
+    def bind_inference_admission(self, admission: InferenceAdmission) -> None:
+        self._inference_admission = admission
+
+    def set_camera_scheduling(self, enabled: bool) -> None:
+        """Change resource locking only while the caller holds an inference drain."""
+        self._camera_scheduling = enabled
+        self._camera_locks.clear()
+        if self.perception_engine is not None:
+            self.perception_engine.set_camera_scheduling(enabled)
+
+    def _camera_lock(self, did: str) -> asyncio.Lock:
+        if did not in self._camera_locks:
+            self._camera_locks[did] = asyncio.Lock()
+        return self._camera_locks[did]
+
     def set_tierc_frame_provider(self, provider) -> None:
         """透传"按 did 取最近一帧"回调给底层引擎(tier_c 定期清 live 检测用)。"""
         if self.perception_engine is not None:
@@ -439,7 +523,11 @@ class PerceptionEngineProxy:
             return  # PREREQ_MISSING / FAILED — nothing to stop, preserve lifecycle
         get_monitor().set_lifecycle(NodeName.ENGINE, Lifecycle.STOPPED)
         try:
-            await self.perception_engine.close()
+            if self._inference_worker is not None and self._inference_worker.is_running:
+                await self.perception_engine.stop_tierc_clear()
+                await self._inference_worker.submit(self.perception_engine.close())
+            else:
+                await self.perception_engine.close()
         except AttributeError:
             pass
         except Exception as e:  # noqa: BLE001
@@ -449,8 +537,8 @@ class PerceptionEngineProxy:
         """运行时热更 omni_fps（含其顶起的 tracker fps）到活跃引擎，不重建、不重载模型。
 
         与 ``rebuild`` 不同：不销毁引擎实例，只原地更新 config + 刷新构造期派生缓存，
-        在途 track 状态全保留。持 ``_engine_lock`` 与在飞 perceive 互斥，避免推理线程
-        读到半更新状态。引擎未起（未配模型 / 降级态，``perception_engine is None``）时
+        在途 track 状态全保留。调用方先排空推理，逐路模式不靠 ``_engine_lock`` 互斥。
+        引擎未起（未配模型 / 降级态，``perception_engine is None``）时
         no-op：settings 已由 PUT config 持久化，下次 ``_init_engine`` 自然读到新值。
         """
         async with self._engine_lock:
@@ -484,6 +572,9 @@ class PerceptionEngineProxy:
         convert_ms: float,
         main_loop: asyncio.AbstractEventLoop,
         skipped_task_ids: list[str],
+        trace_id: str | None = None,
+        device_trace_ids: dict[str, str] | None = None,
+        collect_flow_diagnostics: bool = False,
     ) -> tuple[
         RealtimePerceptionResult | None,
         set[str],
@@ -495,8 +586,9 @@ class PerceptionEngineProxy:
         Receives an already-converted BatchedSnapshot (numpy-only) so this
         thread never touches PyAV frame objects owned by the main thread.
 
-        Returns (result, early_sent_contents, early_sent_rule_ids, early_sent_sugg_ids)
-        where each tracks items already dispatched via streaming callbacks.
+        Returns (result, early_sent_contents, early_sent_rule_ids, early_sent_sugg_ids,
+        cycle_event_id): the first four track items already dispatched via streaming
+        callbacks, the last is this cycle's event-row id.
         early_sent_rule_ids 是 {(rule_id, did): TriggerOutcome | None}——key 是 per-device
         状态机粒度的已早送 pair（同一 rule 在 cam_A early 命中后,cam_B 终态又命中应当照常打
         True(不同桶),故去重必须带 did）；value 是该 pair 本 cycle 的触发结论,update_state 抛
@@ -504,25 +596,39 @@ class PerceptionEngineProxy:
         不回落到跨 cycle 的记账表旧值;只有本 cycle 完全没处理到的规则才省略整行)。
         early_sent_sugg_ids 记 per-omni 早送过的 suggestion 事件链 id：merge 已把这些新链
         保留进 result.suggestions（供 dump/上下文），发送侧据此跳过、防对 Agent 重发。
+        cycle_event_id 是本 cycle 那条事件行的 id：在这里就定好并随元组交回，终态落库
+        用它、不在 _persist_meaningful_event 里另 mint 一个（另 mint 的话早送与主循环
+        已经写进台账的那个 id 就指向不存在的行了）。
         """
         assert self.perception_engine is not None
         early_sent_contents: set[str] = set()
         early_sent_rule_ids: dict[tuple[str, str], "TriggerOutcome | None"] = {}
         early_sent_sugg_ids: set[int] = set()
+        # 本 cycle 事件行的 id，在引擎调用**之前**就定下：早送回调在下面那次调用内部
+        # 同步跑，等它跑完再 mint 就已经晚了一步——而早送正是进入边沿真正 fire 动作的
+        # 那条路（终态主循环见到同一个 pair 会跳过）。两条路拿到的是同一个值，动作台账
+        # 与这条事件行因此对得上。行本身仍由 _persist_meaningful_event 落，id 只是提前
+        # 定：这个 cycle 若不写事件行（不有意义 / 无 artifacts），这个 id 就没有宿主。
+        cycle_event_id = str(uuid.uuid4())
 
         # 当 self._inference_worker is not None 时，本协程跑在 inference 线程
         # 的持久 loop 上。engine 在此处 await callback 后，callback 内部任何
         # asyncio.create_task(...) 都会挂在 worker loop 上，把 callback 派发回
         # 主 loop 后，副作用（如 RuleRunner._spawn_fire）创建的 task 才有稳定
         # 的执行环境。
+        artifacts = get_event_artifacts()
+
         def _on_main_loop(coro_fn):
             async def wrapped(*args, **kwargs):
+                async def deliver():
+                    if _can_publish(artifacts):
+                        await coro_fn(*args, **kwargs)
+
                 if asyncio.get_running_loop() is main_loop:
-                    return await coro_fn(*args, **kwargs)
-                fut = asyncio.run_coroutine_threadsafe(
-                    coro_fn(*args, **kwargs), main_loop
-                )
-                return await asyncio.wrap_future(fut)
+                    await deliver()
+                else:
+                    fut = asyncio.run_coroutine_threadsafe(deliver(), main_loop)
+                    await asyncio.wrap_future(fut)
 
             return wrapped
 
@@ -550,6 +656,8 @@ class PerceptionEngineProxy:
 
             svc = get_manager().rule_service
             for r in rules:
+                if not _can_publish(artifacts):
+                    return
                 # source_did 取真 did(pipeline 的 _run_device 注入,单元素列表);异常态空列表
                 # 兜底 "perception",保留 fallback 行为不抛 IndexError。
                 did = r.source_device_ids[0] if r.source_device_ids else "perception"
@@ -571,6 +679,7 @@ class PerceptionEngineProxy:
                     trigger_room=r.room_name,
                     trigger_dids=r.source_device_ids,
                     caption="", device_name=r.device_name,
+                    trigger_event_id=cycle_event_id,
                 )
 
         @_on_main_loop
@@ -617,6 +726,9 @@ class PerceptionEngineProxy:
                 on_early_speeches=_on_early_speeches,
                 on_early_matched_rules=_on_early_matched_rules,
                 on_early_suggestions=_on_early_suggestions,
+                trace_id=trace_id,
+                device_trace_ids=device_trace_ids,
+                collect_flow_diagnostics=collect_flow_diagnostics,
             )
         except OmniError as e:
             # 兜底分支:主路径 run_batch_pipeline 已在 _run_device 内逐相机吞掉 OmniError
@@ -651,7 +763,7 @@ class PerceptionEngineProxy:
             if not result.skipped:
                 logger.info(
                     "✅ realtime_perceive: %s | skipped_task_ids=%s",
-                    result.model_dump_json(ensure_ascii=False),
+                    result.model_dump_json(ensure_ascii=False, exclude=_EXCLUDE_TIMING),
                     skipped_task_ids,
                 )
 
@@ -660,6 +772,7 @@ class PerceptionEngineProxy:
             early_sent_contents,
             early_sent_rule_ids,
             early_sent_sugg_ids,
+            cycle_event_id,
         )
 
     async def _on_demand_perceive_impl(
@@ -687,33 +800,43 @@ class PerceptionEngineProxy:
     async def realtime_perceive(
         self, batch: PerceptionBatch,
         artifacts: OmniEventArtifacts | None = None,
+        trace_id: str | None = None,
+        device_trace_ids: dict[str, str] | None = None,
+        collect_flow_diagnostics: bool = False,
+        *,
+        window_rules: tuple[list[dict], list[str]] | None = None,
     ) -> tuple[
         RealtimePerceptionResult | None,
         set[str],
         dict[tuple[str, str], TriggerOutcome | None],
         set[int],
+        str | None,
     ]:
         """Run full engine pipeline — offloaded to inference thread.
 
-        Returns (result, early_sent_contents, early_sent_rule_ids, early_sent_sugg_ids)
-        for dedup in post-processing.
+        Returns (result, early_sent_contents, early_sent_rule_ids, early_sent_sugg_ids,
+        cycle_event_id) for dedup in post-processing.
 
         artifacts: 可选;若非 None,inference 线程 omni 内部产出的 clip 字节
         会按 device_id 写入 artifacts.clips,omni HTTP 调用 trace 会累积到
         artifacts.trace.调用方负责创建 OmniEventArtifacts() 传入(ContextVar 不跨
         executor 线程,只能显式透传 reference).
         """
-        # _engine_lock:与 stop_to_unconfigured 互斥,持锁期间引擎不会被 teardown 拔掉。
-        async with get_monitor().track_async(NodeName.ENGINE, "perceive") as _eng_h, self._engine_lock:
-            if not self.ready:
+        scheduled_camera = artifacts is not None and artifacts.scheduled_camera
+        lock = self._engine_lock
+        if scheduled_camera:
+            if not self._camera_scheduling or len(batch.devices) != 1 or window_rules is None:
+                raise ValueError("a scheduled window requires a single camera and its rule snapshot")
+            lock = self._camera_lock(next(iter(batch.devices)))
+        async with get_monitor().track_async(NodeName.ENGINE, "perceive") as _eng_h, lock:
+            if not self.ready or not _can_publish(artifacts):
                 _eng_h.skip_rolling()
-                return None, set(), {}, set()
+                return None, set(), {}, set(), None
 
-            from miloco.manager import get_manager
-
-            rules = await get_manager().rule_service.get_effectively_enabled_rules()
-            rules = [rule.model_dump() for rule in rules]
-            rules, skipped_task_ids = _filter_completed_event_rules(rules)
+            if window_rules is None:
+                rules, skipped_task_ids = await self.get_realtime_rules()
+            else:
+                rules, skipped_task_ids = window_rules
 
             device_count = sum(1 for d in batch.devices.values() if d.has_data)
 
@@ -726,7 +849,7 @@ class PerceptionEngineProxy:
 
             if batched_snapshot is None:
                 _eng_h.skip_rolling()
-                return None, set(), {}, set()
+                return None, set(), {}, set(), None
 
             if batch.end_timestamp and batch.start_timestamp:
                 _eng_h.add_window_ms(batch.end_timestamp - batch.start_timestamp)
@@ -736,11 +859,11 @@ class PerceptionEngineProxy:
             # run_coroutine_threadsafe 调度(脱离下方 worker loop, 否则写库协程会在 worker
             # shutdown 时被 cancel, 候选永远写不进)。
             if self.perception_engine is not None:
-                self.perception_engine.set_main_loop(main_loop)
+                self.perception_engine.set_main_loop(main_loop, admission=self._inference_admission)
             # 协程在主线程创建（closure 捕获主线程 trace_id / artifacts 值），通过
             # InferenceWorker.submit() 调度到 worker 线程的持久 loop 上执行。
             # 持久 loop 只创建一次 default executor，消除反复建/拆线程的开销和泄漏。
-            trace_id = get_trace_id()
+            trace_id = trace_id or get_trace_id()
             if self._inference_worker is not None:
                 return await self._inference_worker.submit(
                     _run_with_trace_id(
@@ -752,6 +875,9 @@ class PerceptionEngineProxy:
                             convert_ms,
                             main_loop,
                             skipped_task_ids,
+                            trace_id,
+                            device_trace_ids,
+                            collect_flow_diagnostics,
                         ),
                         artifacts=artifacts,
                     )
@@ -768,6 +894,9 @@ class PerceptionEngineProxy:
                         convert_ms,
                         main_loop,
                         skipped_task_ids,
+                        trace_id,
+                        device_trace_ids,
+                        collect_flow_diagnostics,
                     )
             return await self._realtime_perceive_impl(
                 batched_snapshot,
@@ -776,7 +905,24 @@ class PerceptionEngineProxy:
                 convert_ms,
                 main_loop,
                 skipped_task_ids,
+                trace_id,
+                device_trace_ids,
+                collect_flow_diagnostics,
             )
+
+    async def get_realtime_rules(self) -> tuple[list[dict], list[str]]:
+        from miloco.rule.schema import OMNI_SOURCE_TYPE, RuleDirection
+
+        all_rules = await self._load_enabled_rules()
+        guard_needed_task_ids = {
+            rule.task_id
+            for rule in all_rules
+            if rule.task_id
+            and rule.resolved_direction in (RuleDirection.ENTER, RuleDirection.SESSION)
+            and rule.resolved_source_type != OMNI_SOURCE_TYPE
+        }
+        rules = [rule.model_dump() for rule in omni_rules_only(all_rules)]
+        return _filter_completed_event_rules(rules, guard_needed_task_ids)
 
     async def on_demand_perceive(
         self, batch: PerceptionBatch, query: str,
@@ -787,7 +933,14 @@ class PerceptionEngineProxy:
         artifacts: omni 内部产出的 clip 字节和 trace 会写入
         artifacts.clips / artifacts.trace（同 realtime_perceive 语义）。
         """
-        async with get_monitor().track_async(NodeName.ENGINE, "on_demand") as _eng_h, self._engine_lock:
+        async with (
+            get_monitor().track_async(NodeName.ENGINE, "on_demand") as _eng_h,
+            self._engine_lock,
+            AsyncExitStack() as camera_locks,
+        ):
+            if self._camera_scheduling:
+                for did in sorted(batch.devices):
+                    await camera_locks.enter_async_context(self._camera_lock(did))
             if not self.ready:
                 _eng_h.skip_rolling()
                 return None
@@ -823,6 +976,7 @@ class PerceptionEngineProxy:
         early_sent_sugg_ids: set[int] | None = None,
         device_ids: list[str] | None = None,
         artifacts: OmniEventArtifacts | None = None,
+        cycle_event_id: str | None = None,
     ):
         """Handle realtime perception result — runs on main loop.
 
@@ -833,8 +987,14 @@ class PerceptionEngineProxy:
         artifacts.clips value 形态为 `(bytes, ClipKind)`,kind ∈ {"mp4","m4a"} 决定
         落盘扩展名 + SSE 推 kind.artifacts.trace 由 omni HTTP 调用 finally 填入,
         随 clip 一起落到 event_dir.
+
+        cycle_event_id 同样由 processor 透传（`realtime_perceive` 的第五个返回值）,
+        既交给两个 update_state 循环（动作台账按它记住自己属于哪条事件行），也交给
+        _persist_meaningful_event 当行 id —— 一个 cycle 里这两处必须是同一个值。不传
+        时（直接调用本方法的单元测试 / 老调用方）行为与引入前一致：台账无链路、落库
+        自己 mint id。
         """
-        if result.skipped:
+        if result.skipped or not _can_publish(artifacts):
             return
 
         from miloco.manager import get_manager
@@ -897,6 +1057,8 @@ class PerceptionEngineProxy:
         # spawn 后异常照常上抛，与「persist 领先循环」时的传播语义一致。
         try:
             for matched_rule in result.matched_rules:
+                if not _can_publish(artifacts):
+                    return
                 did = matched_rule.source_device_ids[0] if matched_rule.source_device_ids else "perception"
                 if early_sent_rule_ids and (matched_rule.rule_id, did) in early_sent_rule_ids:
                     continue
@@ -913,6 +1075,7 @@ class PerceptionEngineProxy:
                     cycle_source_states=cycle_source_states_by_rule.get(
                         matched_rule.rule_id
                     ),
+                    trigger_event_id=cycle_event_id,
                 )
                 main_loop_pending.discard(matched_rule.rule_id)
                 outcomes_by_rule.setdefault(matched_rule.rule_id, []).append(outcome)
@@ -933,8 +1096,15 @@ class PerceptionEngineProxy:
                 matched_pairs |= early_sent_rule_ids.keys()
 
             enabled_set = set(svc.get_enabled_rule_ids())
+            camera_exit_args = (
+                {"camera_exit_wait": artifacts.camera_exit_wait}
+                if artifacts is not None and artifacts.camera_exit_wait is not None
+                else {}
+            )
             for did, rule_ids in result.device_rule_map.items():
                 for rule_id in rule_ids:
+                    if not _can_publish(artifacts):
+                        return
                     if (rule_id, did) in matched_pairs:
                         continue
                     # 防 race:下发后 rule 在 cycle 内被 disable
@@ -945,18 +1115,24 @@ class PerceptionEngineProxy:
                         did,
                         False,
                         cycle_source_states=cycle_source_states_by_rule.get(rule_id),
+                        # 喂 False 这条路也带 id：duration 规则的达标 fire 由
+                        # _evaluate_duration 在每次 update_state 里评，窗口填满的那一刻
+                        # 可以正好落在确认离开的周期（见 _dispatch_event EXITED 处的说明），
+                        # 那次真派发同样要把本轮的事件 id 记进 rule state。
+                        trigger_event_id=cycle_event_id,
+                        **camera_exit_args,
                     )
         finally:
             # 主循环里判定未完成的 rule 并入证据残缺（与早送 value=None 同归「未知」）。
             incomplete_rule_ids |= main_loop_pending
             # T6: meaningful_events 后台异步持久化 — 不阻塞 webhook 主路径(B4/B11)。
             # 放 finally:循环之后取到就地累积的触发状态快照（outcomes_by_rule），随 event 落库；
-            # 循环即使抛异常也仍落库。两路快照都只含本周期真值——主循环靠 update_state 返回值，
+            # 窗口仍有效时，循环抛异常也会落库。两路快照都只含本周期真值——主循环靠 update_state 返回值，
             # 早送靠 early_sent_rule_ids 的 value；任一路判定未完成（主循环停在 pending / 早送
             # value 留 None）的规则进 incomplete_rule_ids、展示层显式标「未知」；只有本 cycle
             # 完全没处理到的规则才省略整行。失败仅 log、不抛（降级路径都在 _persist 内自处理）。
             # 任务挂 _PERSIST_BG_TASKS 强引用，防 asyncio 弱引用模型下 GC 在完成前回收。
-            if artifacts is not None:
+            if artifacts is not None and artifacts.can_publish():
                 from miloco.rule.schema import aggregate_outcomes
 
                 # 同 rule 多摄像头取最强信号（FIRED > COUNTING > STILL_IN > NOT_FIRED）。
@@ -974,6 +1150,7 @@ class PerceptionEngineProxy:
                         artifacts=artifacts,
                         rule_statuses=rule_statuses,
                         incomplete_rule_ids=incomplete_rule_ids,
+                        event_id=cycle_event_id,
                     )
                 )
                 _PERSIST_BG_TASKS.add(task)
@@ -982,6 +1159,8 @@ class PerceptionEngineProxy:
         # result.suggestions 含本窗全部「新链」（dump/上下文已完整）。per-omni 下这些新链
         # 已在 _on_early_suggestions 逐相机早送过（id 记入 early_sent_sugg_ids）——此处据此
         # 跳过、避免对 Agent 重发；batch 模式无早送（集合为空）→ 全量上报。
+        if not _can_publish(artifacts):
+            return
         pending_suggestions = [
             s for s in result.suggestions
             if not (early_sent_sugg_ids and s.id in early_sent_sugg_ids)
@@ -1007,6 +1186,8 @@ class PerceptionEngineProxy:
                 )
 
         # handle speeches (skip those already sent via streaming early callback)
+        if not _can_publish(artifacts):
+            return
         speeches: list[Speech] = []
         for interaction in result.speeches:
             if interaction.needs_response and interaction.is_complete:
@@ -1024,7 +1205,6 @@ class PerceptionEngineProxy:
                 )
             # B2 单源真值:文本构造延迟到 drainer(builder 二次过滤对已过滤列表 idempotent)
             await dispatch_event("interaction", speeches, build_speeches_text)
-
 
 # ─── meaningful_events 后台持久化(异步,不阻塞 webhook 主路径)───────────
 
@@ -1061,6 +1241,7 @@ async def _persist_meaningful_event(
     artifacts: OmniEventArtifacts,
     rule_statuses: dict[str, TriggerOutcome] | None = None,
     incomplete_rule_ids: set[str] | None = None,
+    event_id: str | None = None,
 ) -> None:
     """后台异步入 meaningful_events 表 + 落 event artifacts + 推 SSE.
 
@@ -1080,12 +1261,20 @@ async def _persist_meaningful_event(
     用于复盘 LLM 决策.snapshot_count 字段语义复用为"成功落盘 clip 的 device 数".
 
     任何异常仅 error log,不抛(B4 / B11 非阻塞约束).
+
+    ``event_id`` 由感知侧提前 mint 并透传:本轮若有规则动作落台账,它们的
+    trigger_event_id 正是这个值,行 id 只能由这里定、不能自己另 mint 一个。不传时
+    (老调用方) 自己 mint。注意本函数可能在 ``is_meaningful`` 为假时直接返回 ——
+    那种 cycle 不写行,提前发出去的这个 id 就没有宿主。
     """
+    if not artifacts.can_publish():
+        return
+
     from miloco.database.meaningful_events_dao import MeaningfulEventDao  # noqa: F401
     from miloco.manager import get_manager
     from miloco.perception.event_classifier import classify
     from miloco.perception.event_text_builder import build_agent_text
-    from miloco.perception.events_service import probe_has_ref
+    from miloco.perception.events_service import probe_has_ref, probe_visual_artifacts
     from miloco.perception.snapshot_writer import (
         check_disk_space,
         get_snapshot_root,
@@ -1107,11 +1296,9 @@ async def _persist_meaningful_event(
 
         mgr = get_manager()
         dao = mgr.meaningful_events_dao
-        event_id = str(uuid.uuid4())
+        event_id = event_id or str(uuid.uuid4())
         timestamp_ms = int(time.time() * 1000)
-        # timing 已被 observability traces 消费,DB 里这份是冗余副本
-        payload_dict = result.model_dump()
-        payload_dict.pop("timing", None)
+        payload_dict = result.model_dump(exclude=_EXCLUDE_TIMING)
         payload_json = json.dumps(payload_dict, ensure_ascii=False)
 
         # 反查 rule_names:让 DB.text 与 webhook 文本里 rule 段渲染为
@@ -1148,13 +1335,16 @@ async def _persist_meaningful_event(
         )
 
         # relevant 为空(如老测试数据未标 source_device_ids)时保持原有全量列表不收窄;
-        # 否则 device_ids、artifacts.clips 与 artifacts.ref_frames 必须同步收窄——都是
-        # 按 device 归属的产物:device_ids 驱动"日志展示哪些摄像头",clips 驱动"落盘哪些
-        # 摄像头的 clip",ref_frames 驱动"落盘哪些摄像头的全景参考帧"。不同步会导致不相关
-        # 摄像头的 clip / ref.jpg 被落盘,而其 device_id 已不在 device_ids 内 → ref 经
-        # locate_ref 的 device_ids 校验取不到(404)、也不进 feedback pack,纯占
-        # snapshot_max_disk_mb 配额;snapshot_count 亦与 device_ids 长度对不上
-        # (save_event_artifacts 返回的 clip_dids 必是 artifacts.clips 的子集)。
+        # 否则 device_ids、artifacts.clips / image_frames / image_audio 与
+        # artifacts.ref_frames 必须同步收窄——都是按 device 归属的产物:device_ids 驱动
+        # "日志展示哪些摄像头",clips 驱动"落盘哪些摄像头的 clip",image_frames /
+        # image_audio 驱动"落盘哪些摄像头的图片序列与独立音频",ref_frames 驱动"落盘哪些
+        # 摄像头的全景参考帧"。不同步会导致不相关摄像头的 clip / frames/*.jpg / audio.m4a /
+        # ref.jpg 被落盘,而其 device_id 已不在 device_ids 内 → ref 经 locate_ref 的
+        # device_ids 校验取不到(404)、也不进 feedback pack,纯占 snapshot_max_disk_mb
+        # 配额;snapshot_count 亦与 device_ids 长度对不上(save_event_artifacts 返回的是
+        # 落盘产物的 did 并集,即 clips ∪ image_frames ∪ image_audio,必是收窄后各
+        # artifacts dict 的子集)。
         # trace / gallery / crop_meta 不是按事件相关性归属的产物,不参与收窄。
         relevant_device_ids = _collect_relevant_device_ids(result)
         if relevant_device_ids:
@@ -1163,11 +1353,22 @@ async def _persist_meaningful_event(
                 did: payload for did, payload in artifacts.clips.items()
                 if did in relevant_device_ids
             }
+            artifacts.image_frames = {
+                did: frames for did, frames in artifacts.image_frames.items()
+                if did in relevant_device_ids
+            }
+            artifacts.image_audio = {
+                did: audio for did, audio in artifacts.image_audio.items()
+                if did in relevant_device_ids
+            }
             artifacts.ref_frames = {
                 did: jpeg for did, jpeg in artifacts.ref_frames.items()
                 if did in relevant_device_ids
             }
 
+        # 规则查询可能让出事件循环。写入前重新确认资格，入库后连续完成产物与 SSE。
+        if not artifacts.can_publish():
+            return
         insert_ok = dao.insert(
             event_id=event_id,
             timestamp=timestamp_ms,
@@ -1190,6 +1391,8 @@ async def _persist_meaningful_event(
         count = 0
         if (
             artifacts.clips
+            or artifacts.image_frames
+            or artifacts.image_audio
             or artifacts.trace is not None
             or artifacts.gallery
             or artifacts.ref_frames
@@ -1227,6 +1430,9 @@ async def _persist_meaningful_event(
         # 口径一致 —— 否则实时插入的 Smart Crop 事件在刷新前 has_ref 恒 false.
         has_trace = (get_snapshot_root() / event_id / "omni_trace.json.gz").exists()
         has_ref = probe_has_ref(get_snapshot_root(), event_id, device_ids)
+        visual_kind, has_audio_artifact, image_frame_counts = probe_visual_artifacts(
+            get_snapshot_root(), event_id, device_ids
+        )
 
         try:
             _publish_meaningful_event(
@@ -1242,6 +1448,9 @@ async def _persist_meaningful_event(
                 clip_kind=clip_kind,
                 has_trace=has_trace,
                 has_ref=has_ref,
+                visual_artifact_kind=visual_kind,
+                image_frame_counts=image_frame_counts,
+                has_audio_artifact=has_audio_artifact,
             )
         except Exception as e:  # noqa: BLE001
             logger.error("SSE publish failed for event %s: %s", event_id, e)
@@ -1264,6 +1473,9 @@ def _publish_meaningful_event(
     clip_kind: str | None = None,
     has_trace: bool = False,
     has_ref: bool = False,
+    visual_artifact_kind: str = "none",
+    image_frame_counts: dict[str, int] | None = None,
+    has_audio_artifact: bool = False,
 ) -> None:
     """通过 processor._publish 推送 meaningful_event SSE 帧.
 
@@ -1292,5 +1504,8 @@ def _publish_meaningful_event(
         "clip_kind": clip_kind,
         "has_trace": has_trace,
         "has_ref": has_ref,
+        "visual_artifact_kind": visual_artifact_kind,
+        "image_frame_counts": image_frame_counts or {},
+        "has_audio_artifact": has_audio_artifact,
     }
     processor._publish("meaningful_event", payload)

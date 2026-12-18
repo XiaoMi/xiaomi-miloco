@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import logging
 import time
+from abc import abstractmethod
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Literal, Protocol, runtime_checkable
 
 import numpy as np
 from numpy.typing import NDArray
@@ -22,7 +24,34 @@ from miloco.perception.utils import snapshot_from_arrays
 
 logger = logging.getLogger(__name__)
 
+VisualArtifactKind = Literal["video", "images", "audio", "none"]
+CameraExitWait = Callable[[], Awaitable[bool]]
+CameraExitWaitFactory = Callable[[str], CameraExitWait | None]
+
 # ---- Internal pipeline data models (dataclass) ----
+
+
+@dataclass(frozen=True)
+class CameraConnection:
+    did: str
+    generation: int
+
+
+@runtime_checkable
+class CameraWindowSource(Protocol):
+    """A camera adapter that can supply windows for individual connections."""
+
+    @abstractmethod
+    def ready_connections(self) -> list[CameraConnection]:
+        """List connections with a window ready for inference."""
+
+    @abstractmethod
+    def is_current_connection(self, connection: CameraConnection) -> bool:
+        """Check whether the connection is still active after a reconnect."""
+
+    @abstractmethod
+    def take_ready_window(self, connection: CameraConnection) -> DeviceData | None:
+        """Take the latest ready window for the requested connection."""
 
 
 @dataclass
@@ -111,6 +140,9 @@ class DeviceData:
     overflow_count: int = 0  # 仅 put 侧 full_action 触发次数,不含 drain skip
     max_buffer_depth: int = 0
     last_overflow_action: str | None = None  # "clear" | "drop" | "skip" | None
+    last_drain_observed_at: int | None = None
+    last_drain_ready_depth_before: int | None = None
+    last_drain_ready_depth_after: int | None = None
 
     @property
     def has_data(self) -> bool:
@@ -497,6 +529,18 @@ class OnDemandLogEntry(BaseModel):
         default=False,
         description="omni_trace.json.gz on disk (list API overrides DB column with live stat)",
     )
+    visual_artifact_kind: VisualArtifactKind = Field(
+        default="none",
+        description="Persisted visual artifact kind: video, images, audio, or none",
+    )
+    image_frame_counts: dict[str, int] = Field(
+        default_factory=dict,
+        description="Per-device image sequence frame count when visual_artifact_kind=images",
+    )
+    has_audio_artifact: bool = Field(
+        default=False,
+        description="Whether an independently persisted audio artifact is available",
+    )
 
 
 class MeaningfulEvent(BaseModel):
@@ -563,6 +607,18 @@ class MeaningfulEvent(BaseModel):
             "该事件是否落有全景参考帧 ref.jpg(仅 Smart Crop 模式:crop 视频同附的整帧上下文)."
             "前端据此在 crop 视频旁展示参考缩略图;经 GET /events/{id}/ref/{device_id} 拉取."
         ),
+    )
+    visual_artifact_kind: VisualArtifactKind = Field(
+        default="none",
+        description="Persisted visual artifact kind: video, images, audio, or none",
+    )
+    image_frame_counts: dict[str, int] = Field(
+        default_factory=dict,
+        description="Per-device image sequence frame count when visual_artifact_kind=images",
+    )
+    has_audio_artifact: bool = Field(
+        default=False,
+        description="Whether an independently persisted audio artifact is available",
     )
 
 

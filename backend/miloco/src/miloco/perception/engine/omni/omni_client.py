@@ -19,21 +19,28 @@ from miloco.perception.engine.omni.circuit_breaker import (
     CircuitOpenError,
     get_omni_circuit_breaker,
 )
-from miloco.perception.engine.omni.constants import MILOCO_USER_AGENT
 from miloco.perception.engine.omni.error_classifier import (
     ClassifiedError,
     ErrorCategory,
     classify_exception,
     classify_response,
 )
-from miloco.perception.engine.omni.provider import OmniProviderAdapter, get_adapter
+from miloco.perception.engine.omni.provider import (
+    OmniProviderAdapter,
+    build_request_headers,
+    get_adapter,
+)
+from miloco.perception.engine.omni.telemetry import (
+    OmniCallTelemetry,
+    publish_omni_telemetry,
+)
 from miloco.perception.snapshot_context import push_omni_trace
 
 logger = logging.getLogger(__name__)
 
 _ENV_KEY = "MILOCO_MODEL__OMNI__API_KEY"
 
-# 三元组变化触发的 fire-and-forget reset task 强引用集合;asyncio 只对 task 持弱引用,
+# 指纹变化触发的 fire-and-forget reset task 强引用集合;asyncio 只对 task 持弱引用,
 # 不持强引用短协程可能被 GC 提前回收。done_callback 里自动 discard。
 _RESET_TASKS: set[asyncio.Task] = set()
 
@@ -144,7 +151,7 @@ def resolve_live_omni_config(base: OmniConfig) -> OmniConfig:
     ``reset_settings()`` 清缓存),即可让新模型在**下一个推理周期**自动生效,无需重启
     进程、不重建引擎。api_key 为空时退回快照值,最终调用点 ``resolve_api_key`` 仍会兜底环境变量。
 
-    副作用:三元组 (model, base_url, api_key) 变化时清熔断状态到 CLOSED。覆盖所有配置源
+    副作用:(model, base_url, api_key, 视觉输入模式) 指纹变化时清熔断状态到 CLOSED。覆盖所有配置源
     (web PUT/activate / CLI set / env / 直接改 config.json)——只要 settings 变了就自动重置。
     """
     from dataclasses import replace
@@ -171,12 +178,45 @@ def resolve_live_omni_config(base: OmniConfig) -> OmniConfig:
     return resolved
 
 
+def _current_visual_input_mode() -> str:
+    """读当前生效的视觉输入模式,读不到按 ``"video"`` 兜底。
+
+    与 ``pipeline._resolve_visual_input_mode`` 读同一配置项、语义一致(那边每个感知周期
+    读一次);不复用它是因为 pipeline 在 omni_client 上层,反过来 import 会成环。settings
+    读不到(未初始化 / 测试替身只带 model)时返回 "video",与不把这一维计入指纹等价。
+    取值不合法时原样返回:指纹只关心"变没变",归一化由 pipeline 负责。
+    """
+    try:
+        from miloco.config import get_settings
+
+        value = (
+            get_settings()
+            .perception.engine.get("input", {})
+            .get("omni_visual_input_mode", "video")
+        )
+    except Exception:  # noqa: BLE001
+        return "video"
+    return value if isinstance(value, str) else "video"
+
+
 def _maybe_reset_breaker_on_config_change(resolved: OmniConfig) -> None:
-    """检测 (model, base_url, api_key) 三元组变化,变了就清熔断。跨调用状态保存在
-    函数属性 ``._last_triple`` 上——比 module-level global 更内聚。"""
-    triple = (resolved.model, resolved.base_url, resolve_omni_api_key(resolved.api_key))
-    prev = getattr(_maybe_reset_breaker_on_config_change, "_last_triple", None)
-    if prev is not None and prev != triple:
+    """检测 (model, base_url, api_key, 视觉输入模式) 指纹变化,变了就清熔断。跨调用状态
+    保存在函数属性 ``._last_fingerprint`` 上——比 module-level global 更内聚。
+
+    视觉输入模式为什么算一维: 它决定这套管线送出去的是 video_url 还是 image_url[],
+    两种表达的失败模式互不相关(例如 provider 对图片序列回 400)。而熔断是**两种模式共享
+    同一个计数器**的: 视频模式连挂到阈值后切到图片模式, 新模式会被上一模式的失败计数
+    直接挡在门外, 表现出来是"切了模式还是不通"。清一次计数让新模式从 CLOSED 重新起步,
+    这正是拿这个开关做 A/B 对照时需要的语义。
+    """
+    fingerprint = (
+        resolved.model,
+        resolved.base_url,
+        resolve_omni_api_key(resolved.api_key),
+        _current_visual_input_mode(),
+    )
+    prev = getattr(_maybe_reset_breaker_on_config_change, "_last_fingerprint", None)
+    if prev is not None and prev != fingerprint:
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -185,7 +225,7 @@ def _maybe_reset_breaker_on_config_change(resolved: OmniConfig) -> None:
             task = loop.create_task(get_omni_circuit_breaker().reset_on_config_change())
             _RESET_TASKS.add(task)
             task.add_done_callback(_RESET_TASKS.discard)
-    _maybe_reset_breaker_on_config_change._last_triple = triple  # type: ignore[attr-defined]
+    _maybe_reset_breaker_on_config_change._last_fingerprint = fingerprint  # type: ignore[attr-defined]
 
 
 async def call_omni(
@@ -219,19 +259,17 @@ async def call_omni(
 
     cb = get_omni_circuit_breaker()
     t0 = time.monotonic()
+    telemetry = OmniCallTelemetry(streaming=bool(forced_stream), started_at=t0)
     raw: dict[str, Any] | None = None
     error: dict[str, Any] | None = None
     short_circuited = False
-    headers = {
-        "Content-Type": "application/json",
-        **adapter.auth_headers(api_key),
-        "User-Agent": MILOCO_USER_AGENT,
-    }
+    headers = build_request_headers(adapter, config.base_url, api_key)
     try:
         await cb.before_call()  # 熔断 OPEN → 直接抛 CircuitOpenError
         async with httpx.AsyncClient(timeout=config.timeout) as client:
             if not forced_stream:
                 resp = await client.post(url, headers=headers, json=body)
+                telemetry.record_response(resp)
                 classified = classify_response(resp)
                 if classified is not None:
                     await cb.record_failure(classified)
@@ -248,7 +286,7 @@ async def call_omni(
                 # 补一次 classify + record_failure 后再抛,与非流路径行为对齐。
                 try:
                     raw = await _collect_stream_response(
-                        client, url, headers, body, adapter
+                        client, url, headers, body, adapter, telemetry=telemetry
                     )
                 except httpx.HTTPStatusError as e:
                     classified = classify_response(e.response)
@@ -291,18 +329,21 @@ async def call_omni(
     finally:
         # 熔断短路 latency=0(不占实际墙钟),便于 dashboard 区分"实际尝试失败"和"熔断跳过"
         latency_ms = 0.0 if short_circuited else (time.monotonic() - t0) * 1000
+        telemetry_data = telemetry.to_dict(duration_ms=latency_ms)
         push_omni_trace(
             request_messages=messages,
             response_raw=raw,
             latency_ms=latency_ms,
             error=error,
             model=config.model,
+            telemetry=telemetry_data,
             inference_params={
                 "temperature": config.temperature,
                 "top_p": config.top_p,
                 "max_tokens": config.max_completion_tokens,
             },
         )
+        publish_omni_telemetry(model=config.model, telemetry=telemetry_data)
 
 
 async def _iter_sse_chunks(resp) -> AsyncGenerator[dict, None]:
@@ -326,6 +367,7 @@ async def _collect_stream_response(
     headers: dict[str, str],
     body: dict[str, Any],
     adapter: OmniProviderAdapter,
+    telemetry: OmniCallTelemetry | None = None,
 ) -> dict[str, Any]:
     """读取 SSE 流并拼接为等效的非流式响应 dict（OpenAI 形态）。
 
@@ -338,6 +380,8 @@ async def _collect_stream_response(
     async with client.stream(
         "POST", url, headers=headers, json=body,
     ) as resp:
+        if telemetry is not None:
+            telemetry.record_response(resp)
         if resp.status_code != 200:
             await resp.aread()
             logger.error("Omni stream error %d: %s", resp.status_code, resp.text[:500])
@@ -355,6 +399,8 @@ async def _collect_stream_response(
             if chunk_usage is not None:
                 usage = chunk_usage
             if delta:
+                if telemetry is not None:
+                    telemetry.observe_content(delta)
                 content_parts.append(delta)
     return {
         "choices": [{"message": {"content": "".join(content_parts)}}],
@@ -367,12 +413,27 @@ def _build_messages(payload: dict, adapter: OmniProviderAdapter) -> list[dict]:
 
     content: list[dict] = [{"type": "text", "text": payload["user_content"]}]
 
-    media_info = payload.get("media_info")
-
-    if payload.get("video_base64"):
+    visual_mode = payload.get("visual_input_mode", "video")
+    image_frames = payload.get("image_frames") or []
+    if visual_mode == "image":
+        if not image_frames and not payload.get("audio_base64"):
+            raise ValueError("image visual input requires image_frames")
+        for frame in image_frames:
+            # 生产侧恒为 _encode_image_frames 产出的 EncodedImageFrame。bytes 过不了 JSON,
+            # 所以不存在"序列化回来变成 dict"这条路 —— 不留 dict 兜底, 免得测试拿裸 dict
+            # 把真实那条分支绕过去。图块形态由 adapter 决定(与 video/audio 一致下沉)。
+            content.append(adapter.build_image_block(frame.data))
+    elif payload.get("video_base64"):
+        media_info = payload.get("video_media_info", payload.get("media_info"))
         content.append(adapter.build_video_block(payload["video_base64"], media_info))
-    elif payload.get("audio_base64"):
-        content.append(adapter.build_audio_block(payload["audio_base64"], media_info))
+
+    # 视频容器已经携带音频时，不再重复追加独立 input_audio；只有音频-only
+    # 或图片模式才需要把独立音频作为单独的多模态 block 传入。
+    if payload.get("audio_base64") and (
+        visual_mode == "image" or not payload.get("video_base64")
+    ):
+        audio_info = payload.get("audio_media_info", payload.get("media_info"))
+        content.append(adapter.build_audio_block(payload["audio_base64"], audio_info))
 
     # Crop images (from tracker)
     for crop in payload.get("crops", []):
@@ -440,11 +501,7 @@ async def call_omni_stream(
         top_p=config.top_p,
         stream=True,
     )
-    headers = {
-        "Content-Type": "application/json",
-        **adapter.auth_headers(api_key),
-        "User-Agent": MILOCO_USER_AGENT,
-    }
+    headers = build_request_headers(adapter, config.base_url, api_key)
     url = adapter.endpoint(config.base_url, config.model, stream=True)
 
     # 累积本次调用最后一次见到的 raw usage（OpenAI 字段），循环结束后统一上报一次，
@@ -455,6 +512,7 @@ async def call_omni_stream(
     short_circuited = False
     cb = get_omni_circuit_breaker()
     t0 = time.monotonic()
+    telemetry = OmniCallTelemetry(streaming=True, started_at=t0)
     try:
         await cb.before_call()
         async with httpx.AsyncClient(
@@ -466,6 +524,7 @@ async def call_omni_stream(
                 headers=headers,
                 json=body,
             ) as resp:
+                telemetry.record_response(resp)
                 classified = classify_response(resp)
                 if classified is not None:
                     await resp.aread()
@@ -481,6 +540,7 @@ async def call_omni_stream(
                         if usage_out is not None:
                             usage_out.update(extract_usage({"usage": raw_usage_seen}))
                     if delta:
+                        telemetry.observe_content(delta)
                         response_chunks.append(delta)
                         yield delta
         await cb.record_success()
@@ -512,15 +572,18 @@ async def call_omni_stream(
             "usage": raw_usage_seen or {},
         }
         latency_ms = 0.0 if short_circuited else (time.monotonic() - t0) * 1000
+        telemetry_data = telemetry.to_dict(duration_ms=latency_ms)
         push_omni_trace(
             request_messages=messages,
             response_raw=raw_for_trace,
             latency_ms=latency_ms,
             error=error,
             model=config.model,
+            telemetry=telemetry_data,
             inference_params={
                 "temperature": config.temperature,
                 "top_p": config.top_p,
                 "max_tokens": config.max_completion_tokens,
             },
         )
+        publish_omni_telemetry(model=config.model, telemetry=telemetry_data)

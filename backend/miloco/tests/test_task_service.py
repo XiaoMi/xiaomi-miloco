@@ -129,6 +129,20 @@ def test_create_task_then_rule_auto_links(service):
     assert len(view.rule_briefs) == 1
     assert view.rule_briefs[0].rule_id == rule_id
     assert view.rule_briefs[0].query == "客厅有人"
+    # 规则名要跟着带上：prompt 的「# 待判断规则」段用的就是它，详情页要照它查日志
+    assert view.rule_briefs[0].name == "[t1] r"
+    assert view.rule_briefs[0].enabled is True
+
+
+def test_rule_brief_carries_enabled(service):
+    """停用的 rule 不进运行期拓扑、也不进感知 prompt，摘要要带上 enabled 供界面区分。"""
+    service.create_task(TaskCreateRequest(task_id="t1", description="d"))
+    rule = _make_rule_obj(task_id="t1", query="客厅有人")
+    rule.enabled = False
+    RuleRepo().create(rule)
+
+    view = service.get_full_view("t1")
+    assert view.rule_briefs[0].enabled is False
 
 
 def test_create_task_defaults_to_permanent(service):
@@ -840,8 +854,10 @@ def test_action_desc_keeps_prop_and_action_shape():
 
 
 def test_state_action_desc_keeps_payload_out():
-    """state 摘要只带形态。前端按「；」切分摘要串(TasksPage.splitActions),
-    TTS 文案里的分号会把一条动作切成几行残句。"""
+    """state 摘要只带形态、不带 payload —— 摘要只表达「有哪些动作」。
+
+    TTS 文案里的分号曾把按「；」切分的摘要串切成残句；摘要不再承载文案后，
+    具体文案由前端从 task 边界动作槽的原始动作对象渲染。"""
     from miloco.rule.schema import RuleAction
     from miloco.task.service import _action_desc_short
 
@@ -908,6 +924,9 @@ def test_full_view_exposes_every_action_slot(service):
 
     _mk_task(service)
     assert set(TaskRepo().get_full_view("t1")["actions"]) == {
+        "on_enter_execution_mode",
+        "on_exit_execution_mode",
+        "on_target_execution_mode",
         "on_enter_actions",
         "on_enter_desc",
         "on_exit_actions",
@@ -949,6 +968,51 @@ def test_set_actions_clears_a_slot_when_explicitly_null(service):
     view = service.get_full_view("t1")
     assert view.actions.on_enter_desc == "进"
     assert view.actions.on_exit_desc is None
+
+
+def test_set_actions_changes_each_slot_mode_independently(service):
+    from miloco.task.schema import TaskActionsUpdateRequest
+
+    _mk_task(service)
+    service.set_boundary_actions(
+        "t1",
+        TaskActionsUpdateRequest(
+            on_enter_execution_mode="parallel_by_device",
+            on_target_execution_mode="parallel_by_device",
+        ),
+    )
+    service.set_boundary_actions(
+        "t1", TaskActionsUpdateRequest(on_exit_execution_mode="parallel_by_device")
+    )
+
+    view = service.get_full_view("t1")
+    assert view.actions.on_enter_execution_mode == "parallel_by_device"
+    assert view.actions.on_exit_execution_mode == "parallel_by_device"
+    assert view.actions.on_target_execution_mode == "parallel_by_device"
+
+    # 只改一个槽，不会把别的槽带回默认
+    service.set_boundary_actions(
+        "t1", TaskActionsUpdateRequest(on_enter_execution_mode="sequential")
+    )
+    view = service.get_full_view("t1")
+    assert view.actions.on_enter_execution_mode == "sequential"
+    assert view.actions.on_exit_execution_mode == "parallel_by_device"
+    assert view.actions.on_target_execution_mode == "parallel_by_device"
+
+
+def test_set_actions_rejects_null_execution_mode(service):
+    """枚举列 NOT NULL：null 不是"清空"，恢复顺序要显式传 sequential。"""
+    from miloco.middleware.exceptions import ValidationException
+    from miloco.task.schema import TaskActionsUpdateRequest
+
+    _mk_task(service)
+    with pytest.raises(ValidationException, match="on_exit_execution_mode"):
+        service.set_boundary_actions(
+            "t1", TaskActionsUpdateRequest(on_exit_execution_mode=None)
+        )
+    assert (
+        service.get_full_view("t1").actions.on_exit_execution_mode == "sequential"
+    )
 
 
 def test_set_actions_reports_missing_task(service):
@@ -996,6 +1060,57 @@ def test_full_view_exposes_rule_direction(service):
 
     view = service.get_full_view("t1")
     assert [b.direction for b in view.rule_briefs] == ["exit"]
+
+
+def test_an_iot_rule_stays_in_the_rule_briefs(real_db):
+    """iot rule 是住户自己的意图, 而且本次主场景是它独占一个 task —— 照达标规则那样
+    藏起来的话, 抽屉里那个 task 会走「无触发条件」那个分支, 而住户日志里又显示着它的
+    条件, 界面自相矛盾。
+
+    源字段一起断: 前端按它决定条件框能不能编辑。
+    """
+    from miloco.rule.schema import ConditionItem, RuleConditionDNF
+
+    service = _service_with_rule_stub(None)
+    _mk_task(service)
+    rule = Rule(
+        name="[t1] 门开了",
+        task_id="t1",
+        mode=RuleMode.EVENT,
+        condition=RuleCondition(perceive_device_ids=[], query="玄关门锁 门状态 = 开"),
+        condition_dnf=RuleConditionDNF(
+            any_of=[
+                [
+                    ConditionItem(
+                        source_type="iot",
+                        spec={"did": "d1", "iid": "5.1", "op": "eq", "value": 1},
+                    )
+                ]
+            ]
+        ),
+        action_descriptions=["播报"],
+    )
+    RuleRepo().create(rule)
+
+    view = service.get_full_view("t1")
+    assert [b.source_type for b in view.rule_briefs] == ["iot"]
+
+
+def test_an_omni_rule_reports_the_omni_source(real_db):
+    """与上一条方向相反：源字段恒 "iot" 或恒 "omni" 时只有一条会红。"""
+    service = _service_with_rule_stub(None)
+    _mk_task(service)
+    rule = Rule(
+        name="[t1] 有人",
+        task_id="t1",
+        mode=RuleMode.EVENT,
+        condition=RuleCondition(perceive_device_ids=["cam1"], query="有人经过"),
+        action_descriptions=["播报"],
+    )
+    RuleRepo().create(rule)
+
+    view = service.get_full_view("t1")
+    assert [b.source_type for b in view.rule_briefs] == ["omni"]
 
 
 def test_set_actions_clearing_a_static_slot_writes_empty_list(real_db):

@@ -130,7 +130,7 @@ class ActionLedgerRecord:
     """一次设备控制 / TTS / 场景触发的持久审计,对应 action_ledger 表一行。
 
     value_json 已是序列化好的字符串(set 值 / action in_params,含 TTS 全文);
-    调用方负责 json.dumps,避免 record 层再持有原始对象。
+    detail 是可选扩展 JSON,由 to_row 序列化后写入 TEXT 列。
     """
     id: str
     timestamp: int              # 写入时刻 ms
@@ -148,9 +148,17 @@ class ActionLedgerRecord:
     source: str | None = None    # v3: cli | rule
     source_id: str | None = None  # v3: rule 写 rule_id,cli 留空
     home_id: str | None = None   # v4: 设备所属家庭,写入时从 device cache 解析,失败留 NULL
+    # v6: 下发当时的米家授权状态(ok | degraded)。授权被云端拒绝后下发会被直接
+    # 拒绝、请求不再发出,这一列让事后能分清「设备真的没响应」与「当时授权已
+    # 失效、根本没发」——只看 success/result_code 两者长得一样。
+    # 老行为 NULL,表示写入时还没有这个维度。
+    auth_state: str | None = None
+    phase: str | None = None     # v5: enter | exit | legacy(链路记录之前写入的老行)
+    trigger_event_id: str | None = None  # v5: 触发它的事件 id,无链路留 NULL
+    detail: dict[str, Any] | None = None  # v7:扩展观测 JSON
 
     def to_row(self) -> dict[str, Any]:
-        return {
+        row = {
             "id": self.id,
             "timestamp": self.timestamp,
             "action_type": self.action_type,
@@ -167,7 +175,13 @@ class ActionLedgerRecord:
             "source": self.source,
             "source_id": self.source_id,
             "home_id": self.home_id,
+            "auth_state": self.auth_state,
+            "phase": self.phase,
+            "trigger_event_id": self.trigger_event_id,
         }
+        if self.detail is not None:
+            row["detail"] = json.dumps(self.detail, ensure_ascii=False)
+        return row
 
 
 @dataclass

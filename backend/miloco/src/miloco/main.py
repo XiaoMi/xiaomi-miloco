@@ -58,6 +58,7 @@ from miloco.observability.metrics_db import connect as obs_connect
 from miloco.observability.metrics_db import init_schema as obs_init_schema
 from miloco.observability.router import router as observability_router
 from miloco.perception.events_router import router as events_router
+from miloco.perception.inference_admission import InferenceDrainDeferred
 from miloco.perception.router import router as perception_router
 from miloco.person.router import router as person_router
 from miloco.pet.router import router as pet_router
@@ -66,7 +67,7 @@ from miloco.schedule.router import router as schedule_router
 from miloco.schedule.runner import get_runner as get_schedule_runner
 from miloco.task.router import router as task_router
 from miloco.task_record.router import router as task_record_router
-from miloco.utils.common import escape_for_js_string
+from miloco.utils.common import escape_for_js_string, safe_log
 from miloco.utils.paths import miloco_home
 
 load_dotenv()
@@ -480,26 +481,26 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         except asyncio.CancelledError:
             # 这个 CancelledError 是上一行 cancel() 自己引发的，不是外面在取消我们
             pass
+    # iot 源排在停容器之前退订: 反了的话容器会往一个已停的消费方投递, 而 subscribe
+    # 的 docstring 提醒过「退订不保证返回之后不再被回调」。
+    service = get_manager().rule_service
+    iot_source = service.iot_source if service is not None else None
+    if iot_source is not None:
+        await iot_source.stop()
     get_manager().deinit_iot_push()
     get_manager().state_store.stop()
 
-    # 关闭顺序遵循"生产者先于消费者":
-    #   perception engine (traces/events 主要生产者)
-    #   → agent_meta_poller (消费 enqueue,同时是 metrics_client 的生产者:record_agent_run)
-    #   → metrics_client (drain queue + close conn)
-    # 顺序反了会让 stop_engine 期间的 in-flight cycle 命中 client=None 静默丢 trace,
-    # 而这窗口恰好是排查"关机/重启卡住"最想看的最后几秒。
-    # wait_for 防 PPCS SDK C 扩展卡住 → 让后面 cleanup 来不及跑。uvicorn graceful
-    # 默认 30s 后强 kill 整个进程,这里 10s 给 perception 自己 stop 的窗口。
+    # 按生产者先于消费者的顺序关闭。感知先撤回在途窗口的发布资格，再等底层任务退出。
+    # 总时限要同时留给排空和资源关闭，避免 PPCS SDK 卡住拖过整个进程的退出窗口。
     try:
         await asyncio.wait_for(
-            get_manager().perception_service.stop_engine(),
+            get_manager().perception_service.shutdown_engine(),
             timeout=10.0,
         )
-    except asyncio.TimeoutError:
-        logger.warning(
-            "perception engine stop_engine timeout(10s),继续 cleanup 其它资源"
-        )
+    except TimeoutError:
+        logger.warning("Perception shutdown exceeded 10s; continuing process cleanup")
+    except InferenceDrainDeferred as exc:
+        logger.warning("Inference still in flight; skipping explicit perception teardown | %s", exc)
     except Exception as e:
         logger.error("Failed to stop perception engine: %s", e)
 
@@ -721,7 +722,10 @@ async def spa_handler(full_path: str, request: Request):
             # 真 path-traversal(..%2Fetc/passwd 等)→ 不在 static_dir 内 → 404。
             # warning 级 log 让运维事后审计能发现扫描器;截断 200 字符防灌爆 log,
             # %r repr 转义防 log injection。
-            logger.warning("spa_handler path-traversal blocked: %r", full_path[:200])
+            logger.warning(
+                "spa_handler path-traversal blocked: %r",
+                safe_log(full_path[:200]),
+            )
             return Response(status_code=404, content="404 Not Found")
         if real_file.is_file():
             # Cache-Control:vite 输出 /assets/*.{js,css,woff2} 都带 hash,内容

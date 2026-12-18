@@ -10,6 +10,7 @@ import { textResidual } from "@/lib/usageTokens";
 import { authHeaders } from "./register";
 import i18n from "@/i18n";
 import type {
+  ActionExecutionMode,
   ActivityEvent,
   Device,
   DeviceCategory,
@@ -20,6 +21,7 @@ import type {
   HomeEntrySource,
   HomeEntryType,
   HomeStatus,
+  MiotAuthorizeResult,
   Features,
   PerceptionCamera,
   Person,
@@ -44,7 +46,19 @@ import type {
   OmniModelsResult,
   UpgradeCheck,
   UpgradeStatus,
+  TaskAction,
+  TaskRuleDirection,
+  TaskRuleSourceType,
 } from "@/lib/types";
+
+export async function realGetPerceptionFlow(
+  deviceId?: string,
+): Promise<unknown> {
+  const query = deviceId
+    ? `?device_id=${encodeURIComponent(deviceId)}`
+    : "";
+  return apiFetch<unknown>(`/api/perf/perception-flow${query}`);
+}
 
 // backend NormalResponse 包装：{ code, message, data }
 interface Normal<T> {
@@ -59,6 +73,10 @@ interface MiotStatus {
   user_info?: { uid: string; nickname: string; icon?: string };
   /** 最多投喂数(后端 MAX_ENABLED_CAMERAS)，随状态下发。 */
   max_enabled_cameras?: number;
+  /** 授权健康度。与 is_bound 正交：令牌续期被云端拒绝、但 access_token 还没
+   *  到期时 is_bound 仍是 true，只看它会漏报。老后端不返回此字段。 */
+  auth_state?: "ok" | "degraded";
+  auth_degraded_since?: number | null;
 }
 
 // 太短 / 全标点 / 数字 ID / 全是零宽字符 的 nickname 不算可读名字
@@ -120,6 +138,13 @@ function fetchMiotHome(): Promise<Normal<MiotHome>> {
   return homeCache;
 }
 
+/** 测试用:清掉 /api/miot/home 的请求级缓存。5s TTL 会让相邻用例拿到上一个用例的
+ *  mock 数据,表现为「改了 mock 却不生效」——与本文件 usage 那边的 _resetUsageStatsCache 同款。 */
+export function _resetMiotHomeCache(): void {
+  homeCache = null;
+  homeCacheTs = 0;
+}
+
 // PUT 后写穿 cache:把 cache 直接换成新一轮的 fetch promise,不等下次 caller
 // 触发 fetch。同时盖掉可能仍 in-flight 的旧 promise(它会 resolve 出 PUT 前的
 // 旧数据)。这样新 caller(典型:status.reload 紧接着 switchScopeHome)拿到的
@@ -147,7 +172,7 @@ interface BackendDevice {
   sub_devices?: unknown;
 }
 
-interface BackendPropSpec {
+export interface BackendPropSpec {
   description?: string;
   prop_description?: string;
   format?: string;
@@ -159,6 +184,8 @@ interface BackendPropSpec {
   unit?: string;
   value_list?: { name: string; value: number | string }[];
   value_range?: number[];
+  /** 仅 action 有：入参的名字与格式，按顺序对齐台账 value_json 里的入参数组。 */
+  in_params?: { name: string; format: string }[];
 }
 
 interface BackendDeviceStatus {
@@ -201,6 +228,14 @@ export async function realHomeStatus(): Promise<HomeStatus> {
     ).catch(() => null),
   ]);
 
+  // 三路全灭 = 后端不可达，不是「未绑定」也不是「未失效」。单路失败仍按原逻辑
+  // 降级（那是局部故障，其余数据还有意义）；全灭时必须抛错，让上层保留上一份
+  // 数据——否则会合成一份「成功的假状态」（未绑定、设备数 0、失效档消失），
+  // 状态条在后端重启的十几秒里退回黄色「未连」，红色失效提示也被一并吞掉。
+  if (!miot && !home && !engine) {
+    throw new Error("home status unavailable: all upstream calls failed");
+  }
+
   // areas 里偶尔混入 home_id（纯数字字符串），过滤掉
   const realAreas = (home?.data.areas ?? []).filter(
     (a) => !/^\d+$/.test(a.name),
@@ -212,6 +247,10 @@ export async function realHomeStatus(): Promise<HomeStatus> {
       accountName: cleanAccountName(miot?.data.user_info?.nickname),
       userIcon: miot?.data.user_info?.icon,
       userUid: miot?.data.user_info?.uid,
+      // 请求整个失败时 miot 为 null——此时不该报「授权异常」，那是网络问题不是
+      // 授权问题。只有后端明确说 degraded 才算。老后端没有这个字段，同样按 ok。
+      authDegraded: miot?.data.auth_state === "degraded",
+      authDegradedSince: miot?.data.auth_degraded_since ?? undefined,
       devicesCount: home?.data.devices.length ?? 0,
       roomsCount: realAreas.length,
     },
@@ -880,6 +919,23 @@ async function batchWithConcurrency<T>(
   return results;
 }
 
+/** did → 该设备的 spec 表（iid → spec）。日志页拿它把台账里的 iid 翻成人话。
+ *
+ *  走的是与设备控制页同一个 home 请求（5s TTL 缓存共享），**不拉每台设备的 status**
+ *  ——realListDevices 会为每台设备各打一次 /status（并发 6 路、单次 2.5s 超时），
+ *  日志页只要 spec，付不起那个代价，也会撞 MiOT 云端限频。
+ *  取不到 spec 的行由调用方回落成原始 iid，不是错误路径。 */
+export async function realDeviceSpecs(): Promise<
+  Map<string, Record<string, BackendPropSpec>>
+> {
+  const r = await fetchMiotHome();
+  const byDid = new Map<string, Record<string, BackendPropSpec>>();
+  for (const d of r.data.devices) {
+    if (d.spec) byDid.set(d.did, d.spec);
+  }
+  return byDid;
+}
+
 export async function realListDevices(): Promise<Device[]> {
   const r = await fetchMiotHome();
   const devices = r.data.devices;
@@ -924,12 +980,14 @@ export async function realListDevices(): Promise<Device[]> {
       .filter(([iid]) => iid.startsWith("prop."))
       .map(([iid, spec]) => mapProp(iid, spec, valueByIid.get(iid)));
     const statusKind = deviceStatusKind(d, mainSwitch?.current, valueByIid);
+    const meta = mapDeviceMeta(d);
 
     return {
-      did: d.did,
-      name: cleanDeviceName(d.name),
+      did: meta.did,
+      name: meta.name,
       category: cat,
-      room: cleanRoom(d.room),
+      // 设备页保留「未分配」分组：那是它自己的展示口径，与任务详情的括号无关
+      room: meta.room ?? cleanRoom(d.room),
       online: d.online,
       statusText: humanDeviceStatus(d, valueByIid, statusKind),
       statusKind,
@@ -946,13 +1004,68 @@ export async function realListDevices(): Promise<Device[]> {
   });
 }
 
+/** iid → 住户能读的名字。`prop_description` 是 miot spec 的英文原名，`description`
+ *  是云端译好的「服务名 属性名」——先取英文原名再过 zhLabel 词表，表外原样回退
+ *  （英文模式天然就是原文）。导出给日志页复用：同一个属性在两个页面必须同名。 */
+export function specLabel(iid: string, spec: BackendPropSpec): string {
+  return zhLabel(spec.prop_description || spec.description || iid);
+}
+
+/** 能力名：`prop.*` 与 `specLabel` 完全一致；`action.*` 在中文界面改取云端译名。
+ *
+ *  动作 spec 的 `prop_description` 是英文的人类可读名（``Play Text``），中文词表里
+ *  没有，`specLabel` 只能原样回退——中文界面会露出英文。云端译名在 `description`，
+ *  形如「服务名 动作名」，而设备名里通常已含服务名，剥掉前缀只留动作名；译名为空
+ *  （老 spec）才回落 `specLabel`。
+ *
+ *  `description` 是后端按 zh-Hans 固定译好的、不随界面语言变，所以只有中文界面能
+ *  用它——英文等其他界面仍走 `specLabel`（`prop_description` 本身就是英文）。
+ *
+ *  与 `specLabel` 一样导出给动作台账（活动流）复用：同一个能力在任务详情和活动流
+ *  必须同名，否则住户拿两页的串对不上。 */
+export function capabilityLabel(iid: string, spec: BackendPropSpec): string {
+  if (!iid.startsWith("action.") || langKey() !== "zh") {
+    return specLabel(iid, spec);
+  }
+  const full = spec.description?.trim();
+  if (!full) return specLabel(iid, spec);
+  const service = spec.service_description?.trim();
+  if (service && full.startsWith(`${service} `)) {
+    const rest = full.slice(service.length + 1).trim();
+    if (rest) return rest;
+  }
+  return full;
+}
+
+/** spec + 值 → 一句话。分支与 mapProp 同源（bool / value_list / unit 三种），
+ *  差别只在输出形态：mapProp 给的是控件（开关、下拉、滑杆），这里给的是文本。
+ *  读不出意思时返回 null，由调用方回落成原始 JSON——不猜。 */
+export function propValueText(
+  spec: BackendPropSpec,
+  value: unknown,
+): string | null {
+  if (value === null || value === undefined) return null;
+  if (spec.format === "bool") {
+    // 借枚举词表译「开/关」：bool 与枚举 On/Off 在同一个词表里不该有两种译法。
+    return zhEnumValue(value ? "On" : "Off");
+  }
+  if (spec.value_list && spec.value_list.length > 0) {
+    // 用字符串比对：台账的 value_json 过了一次 JSON 往返，数值与字符串的边界会漂。
+    const hit = spec.value_list.find((v) => String(v.value) === String(value));
+    // 值不在枚举里（固件 / 规格漂移）→ 不贴一个近似的名，交给回落。
+    return hit ? zhEnumValue(hit.name) : null;
+  }
+  if (typeof value === "number") return `${value}${zhUnit(spec.unit) ?? ""}`;
+  if (typeof value === "string") return value;
+  return null;
+}
+
 function mapProp(
   iid: string,
   spec: BackendPropSpec,
   value: unknown,
 ): DeviceProperty {
-  const rawLabel = spec.prop_description || spec.description || iid;
-  const label = zhLabel(rawLabel);
+  const label = specLabel(iid, spec);
   const unit = zhUnit(spec.unit);
   const writeable = !!spec.writeable;
 
@@ -1119,6 +1232,50 @@ export async function realListScenes(): Promise<Scene[]> {
   return r.data.scenes.map((s) => ({ id: s.scene_id, name: s.scene_name }));
 }
 
+// ── 任务详情用：设备名 / 房间 / spec（不拉状态） ──────────────
+export interface TaskDeviceMeta {
+  did: string;
+  name: string;
+  /** 有房间时的房间名；未分配 / 脏值（纯数字 home_id）为 undefined。
+   *
+   *  任务详情据此决定要不要渲染括号。**不能复用 cleanRoom 的返回值**：它把
+   *  「未分配」这个**设备页分组文案**当房间名返回，而详情页的括号语义是
+   *  「这台设备在哪个房间」——没有真实房间时就不该出括号。 */
+  room?: string;
+  spec?: Record<string, BackendPropSpec>;
+}
+
+/** 一台设备的「展示元数据」取数口径：did / 名字 / 房间 / spec。
+ *  设备页与任务详情都从这里取，避免哪天清洗规则改了只改一边。
+ *  房间的**呈现**仍分两套：这里把未分配 / 脏值（纯数字 home_id）归成 undefined，
+ *  设备页再 `meta.room ?? cleanRoom(d.room)` 回落进「未分配」分组——那是设备页
+ *  的分组语义；详情页的括号只回答「这台设备在哪个房间」，没有就不画。 */
+function mapDeviceMeta(d: BackendDevice): TaskDeviceMeta {
+  const raw = d.room;
+  return {
+    did: d.did,
+    name: cleanDeviceName(d.name),
+    room: raw && !/^\d+$/.test(raw) ? raw : undefined,
+    spec: d.spec,
+  };
+}
+
+/** 任务详情把动作翻成人话要的全部目录：did → 名字/房间/spec + 场景表。
+ *
+ * 不复用 ``realListDevices``：那个会为**每台设备**打一次 /status（30+ 设备时几十个
+ * 请求，受 MiOT 云端限频），而详情页只做文案翻译，一个状态都用不到。
+ * 场景表直接复用 ``realListScenes``，两者共用 ``fetchMiotHome`` 的缓存 promise。 */
+export async function realListDeviceMeta(): Promise<{
+  devices: TaskDeviceMeta[];
+  scenes: Scene[];
+}> {
+  const [r, scenes] = await Promise.all([fetchMiotHome(), realListScenes()]);
+  return {
+    devices: r.data.devices.map(mapDeviceMeta),
+    scenes,
+  };
+}
+
 export async function realTriggerScene(id: string): Promise<void> {
   await apiFetch<Normal<unknown>>(`/api/miot/scenes/${id}/trigger`, {
     method: "POST",
@@ -1155,11 +1312,19 @@ export async function realBindMiot(): Promise<{ oauthUrl: string }> {
 export async function realAuthorizeMiot(
   code: string,
   state: string,
-): Promise<void> {
-  await apiFetch<Normal<unknown>>("/api/miot/authorize", {
+): Promise<MiotAuthorizeResult> {
+  const r = await apiFetch<
+    Normal<{ account_changed?: boolean; scope_preserved?: boolean } | null>
+  >("/api/miot/authorize", {
     method: "POST",
     body: JSON.stringify({ code, state }),
   });
+  // 老后端不返回这两个字段（data 为 null）：取不到就按原行为走——当成换了账号、
+  // 配置未保留，于是照旧跑选家流程。宁可多问一次，不要静默跳过而把配置丢了。
+  return {
+    accountChanged: r.data?.account_changed ?? true,
+    scopePreserved: r.data?.scope_preserved ?? false,
+  };
 }
 
 export async function realUnbindMiot(): Promise<void> {
@@ -1324,20 +1489,31 @@ interface BackendMeaningfulEvent {
   has_trace?: boolean;
   /** 任一 device 目录下有 ref.jpg → 本事件走了 Smart Crop,有全景参考帧可取. */
   has_ref?: boolean;
+  visual_artifact_kind?: "video" | "images" | "audio" | "none";
+  image_frame_counts?: Record<string, number>;
+  has_audio_artifact?: boolean;
   has_feedback?: boolean;
   feedback_pack_path?: string | null;
   feedback_pack_size?: number | null;
 }
 
+/** 拉有意义事件列表。
+ *
+ *  `eventId` 是**按主键单查**那条路(反查动作的宿主事件):命中就返回那一条、不看时间窗,
+ *  查不到返回空数组而不是报错——「没有这条事件」是正常答案。调用方是折叠视图里那枚
+ *  「触发事件未加载」的 chip:它要的是**说实话**(那条事件在不在、在哪一刻),不是把它
+ *  抓进列表,所以这里拿到的结果只用于提示、不并进 events。 */
 export async function realListActivity(opts?: {
   since?: number;
   before?: number;
   limit?: number;
   offset?: number;
+  eventId?: string;
 }): Promise<ActivityEvent[]> {
   const params = new URLSearchParams();
   if (opts?.since !== undefined) params.set("since", String(opts.since));
   if (opts?.before !== undefined) params.set("before", String(opts.before));
+  if (opts?.eventId) params.set("event_id", opts.eventId);
   params.set("limit", String(opts?.limit ?? 50));
   if (opts?.offset !== undefined) params.set("offset", String(opts.offset));
   const qs = params.toString();
@@ -1358,6 +1534,9 @@ export async function realListActivity(opts?: {
       clip_kind: e.clip_kind,
       has_trace: e.has_trace,
       has_ref: e.has_ref,
+      visual_artifact_kind: e.visual_artifact_kind,
+      image_frame_counts: e.image_frame_counts,
+      has_audio_artifact: e.has_audio_artifact,
       has_feedback: e.has_feedback,
       feedback_pack_path: e.feedback_pack_path,
       feedback_pack_size: e.feedback_pack_size,
@@ -1391,6 +1570,16 @@ export function realOnDemandClipUrl(logId: string, deviceId: string): string {
   return token ? `${base}?token=${encodeURIComponent(token)}` : base;
 }
 
+export function realOnDemandImageUrl(
+  logId: string,
+  deviceId: string,
+  frameIndex: number,
+): string {
+  const token = resolveToken();
+  const base = `/api/perception/on-demand-logs/${encodeURIComponent(logId)}/images/${encodeURIComponent(deviceId)}/${frameIndex}`;
+  return token ? `${base}?token=${encodeURIComponent(token)}` : base;
+}
+
 export async function realSubmitOnDemandFeedback(
   logId: string,
   errorTypes: string[],
@@ -1420,6 +1609,16 @@ export async function realSubmitOnDemandFeedback(
 export function realEventClipUrl(event_id: string, device_id: string): string {
   const token = resolveToken();
   const base = `/api/events/${encodeURIComponent(event_id)}/clip/${encodeURIComponent(device_id)}`;
+  return token ? `${base}?token=${encodeURIComponent(token)}` : base;
+}
+
+export function realEventImageUrl(
+  event_id: string,
+  device_id: string,
+  frame_index: number,
+): string {
+  const token = resolveToken();
+  const base = `/api/events/${encodeURIComponent(event_id)}/images/${encodeURIComponent(device_id)}/${frame_index}`;
   return token ? `${base}?token=${encodeURIComponent(token)}` : base;
 }
 
@@ -1516,6 +1715,9 @@ export function realSubscribeEvents(
         clip_kind: payload.clip_kind,
         has_trace: payload.has_trace,
         has_ref: payload.has_ref,
+        visual_artifact_kind: payload.visual_artifact_kind,
+        image_frame_counts: payload.image_frame_counts,
+        has_audio_artifact: payload.has_audio_artifact,
         has_feedback: payload.has_feedback,
         feedback_pack_path: payload.feedback_pack_path,
         feedback_pack_size: payload.feedback_pack_size,
@@ -1573,17 +1775,18 @@ export async function realRevealDir(path: string): Promise<void> {
   });
 }
 
-// ── 让它休息 / 唤醒 ────────────────────────────────────────
-export async function realPausePerception(): Promise<void> {
-  await apiFetch<Normal<unknown>>("/api/perception/engine/stop", {
-    method: "POST",
-  });
-}
-
+// ── 唤醒 / 重启 ────────────────────────────────────────────
 export async function realResumePerception(): Promise<void> {
   await apiFetch<Normal<unknown>>("/api/perception/engine/start", {
     method: "POST",
   });
+}
+
+export async function realRestartPerception(): Promise<boolean> {
+  const response = await apiFetch<Normal<{ running: boolean }>>("/api/perception/engine/restart", {
+    method: "POST",
+  });
+  return response.data.running;
 }
 
 // ── Token 用量统计（用量 tab）─────────────────────────────────
@@ -2199,6 +2402,17 @@ async function fetchUsageStats(
 // TaskSummaryView 继承 TaskFullView，除基础字段 + record 外，本就带驱动规则
 // （rule_briefs）/ paused_at；一并映射，详情抽屉直接复用列表数据，
 // 不再单独拉 GET /api/tasks/{id}。
+interface BackendAction {
+  did: string;
+  iid: string;
+  value?: unknown;
+  // 形态没有保证：task 边界槽在后端是 list[dict]，内层 params 可以是任意 JSON。
+  // 与 TaskAction.params 保持同一口径，别在这里给调用方「一定是数组」的错觉。
+  params?: unknown;
+  idempotent?: boolean;
+  cooldown_minutes?: number | null;
+}
+
 interface BackendTaskSummary {
   task_id: string;
   description: string;
@@ -2208,16 +2422,22 @@ interface BackendTaskSummary {
   runtime_state?: "off" | "on";
   rule_briefs?: {
     rule_id: string;
+    name?: string;
+    enabled?: boolean;
     query: string;
-    direction?: "enter" | "exit" | "session";
+    direction?: TaskRuleDirection;
+    source_type?: TaskRuleSourceType;
     actions_desc?: string[];
   }[];
   actions?: {
-    on_enter_actions?: unknown[];
+    on_enter_execution_mode?: "sequential" | "parallel_by_device";
+    on_exit_execution_mode?: "sequential" | "parallel_by_device";
+    on_target_execution_mode?: "sequential" | "parallel_by_device";
+    on_enter_actions?: BackendAction[];
     on_enter_desc?: string | null;
-    on_exit_actions?: unknown[];
+    on_exit_actions?: BackendAction[];
     on_exit_desc?: string | null;
-    on_target_actions?: unknown[];
+    on_target_actions?: BackendAction[];
     on_target_desc?: string | null;
   } | null;
   record: {
@@ -2227,6 +2447,17 @@ interface BackendTaskSummary {
     window_remaining: { seconds: number; display: string } | null;
     derived: Record<string, unknown>;
   } | null;
+}
+
+function mapTaskAction(a: BackendAction): TaskAction {
+  return {
+    did: a.did,
+    iid: a.iid,
+    value: a.value,
+    params: a.params ?? null,
+    idempotent: a.idempotent,
+    cooldownMinutes: a.cooldown_minutes ?? null,
+  };
 }
 
 export async function realListTasks(): Promise<Task[]> {
@@ -2242,19 +2473,35 @@ export async function realListTasks(): Promise<Task[]> {
     runtimeState: t.runtime_state ?? "off",
     ruleBriefs: (t.rule_briefs ?? []).map((b) => ({
       ruleId: b.rule_id,
+      name: b.name ?? "",
+      enabled: b.enabled ?? true,
       query: b.query,
       direction: b.direction ?? "enter",
+      sourceType: b.source_type ?? "omni",
       actionsDesc: b.actions_desc ?? [],
     })),
     // 六个槽恒有。后端漏传时归一成"全空"而不是 null —— 调用方据此决定整个分区
     // 渲不渲染, 留一个可空类型只会换来一句永真的判断
     actions: {
+      // 老后端不带这些字段：缺省即旧行为（全串行）。三个槽各自读自己的列。
+      onEnterExecutionMode:
+        t.actions?.on_enter_execution_mode === "parallel_by_device"
+          ? "parallel_by_device"
+          : "sequential",
+      onExitExecutionMode:
+        t.actions?.on_exit_execution_mode === "parallel_by_device"
+          ? "parallel_by_device"
+          : "sequential",
+      onTargetExecutionMode:
+        t.actions?.on_target_execution_mode === "parallel_by_device"
+          ? "parallel_by_device"
+          : "sequential",
       onEnterDesc: t.actions?.on_enter_desc ?? null,
       onExitDesc: t.actions?.on_exit_desc ?? null,
       onTargetDesc: t.actions?.on_target_desc ?? null,
-      onEnterActionCount: (t.actions?.on_enter_actions ?? []).length,
-      onExitActionCount: (t.actions?.on_exit_actions ?? []).length,
-      onTargetActionCount: (t.actions?.on_target_actions ?? []).length,
+      onEnterActions: (t.actions?.on_enter_actions ?? []).map(mapTaskAction),
+      onExitActions: (t.actions?.on_exit_actions ?? []).map(mapTaskAction),
+      onTargetActions: (t.actions?.on_target_actions ?? []).map(mapTaskAction),
     },
     record: t.record
       ? {
@@ -2307,6 +2554,27 @@ export async function realUpdateTaskDescription(
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ description }),
+    },
+  );
+}
+
+// 改某个动作槽的执行方式（PATCH /api/tasks/{id}/actions）。
+// 只带真正改过的槽：后端是 partial 语义，没传的槽保持原样。
+export async function realUpdateTaskExecutionModes(
+  taskId: string,
+  modes: Partial<Record<"enter" | "exit" | "target", ActionExecutionMode>>,
+): Promise<void> {
+  const body: Record<string, string> = {};
+  for (const slot of ["enter", "exit", "target"] as const) {
+    const mode = modes[slot];
+    if (mode) body[`on_${slot}_execution_mode`] = mode;
+  }
+  await apiFetch<Normal<unknown>>(
+    `/api/tasks/${encodeURIComponent(taskId)}/actions`,
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
     },
   );
 }

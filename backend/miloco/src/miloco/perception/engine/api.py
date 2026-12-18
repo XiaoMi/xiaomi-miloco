@@ -17,8 +17,11 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 from numpy.typing import NDArray
 
+from miloco.perception.engine.identity.names import build_name_lookup
 from miloco.perception.engine.identity.tier_u import cam_id_from_device_id
 from miloco.perception.engine_base import BasePerceptionEngine
+from miloco.perception.inference_admission import InferenceAdmissionClosed
+from miloco.perception.snapshot_context import get_event_artifacts
 from miloco.perception.types import (
     URGENCY_RANK,
     AudioFrame,
@@ -38,6 +41,7 @@ if TYPE_CHECKING:
     from miloco.perception.engine.identity.engine import IdentityEngine
     from miloco.perception.engine.identity.tracking_service import TrackingService
     from miloco.perception.engine.types import BatchPipelineResult, OmniContext
+    from miloco.perception.inference_admission import InferenceAdmission
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +70,10 @@ def _physical_did(did: str) -> str:
     两种粒度都要能命中。
     """
     return did.rsplit(":ch", 1)[0] if ":ch" in did else did
+
+
+def rule_selects_device(selectors: list[str] | None, did: str) -> bool:
+    return not selectors or did in selectors or _physical_did(did) in selectors
 
 
 def _ms_since(start: float) -> float:
@@ -343,6 +351,14 @@ class PerceptionEngine(BasePerceptionEngine):
         self._tierc_last_clear_date: dict[str, str] = {}            # key: device_id → "YYYY-MM-DD"
         # 累计帧序号（重审周期判定用）
         self._global_frame_index = 0
+        self._camera_frame_indices: dict[str, int] = {}
+        self._camera_scheduling = False
+
+    def set_camera_scheduling(self, enabled: bool) -> None:
+        self._camera_scheduling = enabled
+        if not enabled and self._camera_frame_indices:
+            self._global_frame_index = max(self._global_frame_index, *self._camera_frame_indices.values())
+            self._camera_frame_indices.clear()
 
     def _scope_label_for(self, device_id: str, room_name: str) -> str:
         """计算（并记忆）一个 device 在所在 room 内的 scope_label，格式 ``"<room>-dev<idx>"``。
@@ -507,7 +523,9 @@ class PerceptionEngine(BasePerceptionEngine):
                 out.append((cam_id, tid))
         return out
 
-    def set_main_loop(self, loop: "asyncio.AbstractEventLoop") -> None:
+    def set_main_loop(
+        self, loop: asyncio.AbstractEventLoop, *, admission: InferenceAdmission | None = None
+    ) -> None:
         """记录持久 app event loop, 并透传给所有(含已缓存)identity engine。client 层每窗
         调一次(幂等); tier_c 写库协程靠它脱离每窗临时 loop(asyncio.run), 不被窗末 cancel。"""
         self._main_loop = loop
@@ -520,7 +538,7 @@ class PerceptionEngine(BasePerceptionEngine):
             and self._identity_lib is not None
             and self._config.identity_engine.tierc_clear.enabled
         ):
-            self._tierc_clear_task = loop.create_task(self._tierc_clear_loop())
+            self._tierc_clear_task = loop.create_task(self._tierc_clear_loop(admission))
 
     def set_tierc_frame_provider(
         self, provider: "Callable[[str], NDArray[np.uint8] | None]"
@@ -528,7 +546,7 @@ class PerceptionEngine(BasePerceptionEngine):
         """注入"按 did 取最近一帧解码图"的回调(由持有 collector 的层接上),供定期清 live 检测。"""
         self._tierc_frame_provider = provider
 
-    async def _tierc_clear_loop(self) -> None:
+    async def _tierc_clear_loop(self, admission: InferenceAdmission | None) -> None:
         """tier_c 闲时定期清:窗内轮询,逐相机整池清空(默认无条件;require_absence 时确认无人才清)。"""
         cfg = self._config.identity_engine.tierc_clear
         logger.info(
@@ -538,9 +556,13 @@ class PerceptionEngine(BasePerceptionEngine):
         )
         while True:
             try:
-                await self._tierc_clear_tick(cfg)
-            except asyncio.CancelledError:
-                raise
+                if admission is None:
+                    await self._tierc_clear_tick(cfg)
+                else:
+                    await admission.run(lambda: self._tierc_clear_tick(cfg))
+            except InferenceAdmissionClosed:
+                # The engine is draining. Retry at the next periodic tick.
+                pass
             except Exception:  # noqa: BLE001
                 logger.warning("[tierc-clear] tick 异常", exc_info=True)
             await asyncio.sleep(cfg.poll_interval_sec)
@@ -708,11 +730,17 @@ class PerceptionEngine(BasePerceptionEngine):
         self._identity_engines[device_id] = eng
         return eng
 
+    async def stop_tierc_clear(self) -> None:
+        if task := self._tierc_clear_task:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            self._tierc_clear_task = None
+
     async def close(self) -> None:
         """关闭引擎——释放所有 per-camera IdentityEngine 资源（dispatcher worker 等）。"""
-        if self._tierc_clear_task is not None:
-            self._tierc_clear_task.cancel()
-            self._tierc_clear_task = None
+        await self.stop_tierc_clear()
+        if self._pending_close_tasks:
+            await asyncio.gather(*self._pending_close_tasks, return_exceptions=True)
         for did, eng in self._identity_engines.items():
             if eng is None:
                 continue
@@ -874,6 +902,7 @@ class PerceptionEngine(BasePerceptionEngine):
             if eng is not None:
                 eng.reset()
         self._global_frame_index = 0
+        self._camera_frame_indices.clear()
         # 旧场景基准帧 vs 新场景首帧的 diff 不代表真实变化,清掉退化为冷启动语义
         self._gate_prev_frames.clear()
         # hold 状态机一并清,首通后按 gate.hold_duration_sec(默认 90s)重新起算
@@ -893,7 +922,7 @@ class PerceptionEngine(BasePerceptionEngine):
         IdentityEngine 的帧数派生量。fps 必须从 base 重算（见 __init__ self._base_fps）。
 
         「不丢 track」仅对 omni_fps-only 变更成立：本路径不停 runner、不重建实例，故活
-        跃 track 状态原样保留；若同时改 window_size，则另经 apply_config_restart 走
+        跃 track 状态原样保留；若同时改 window_size，runner 会走
         stop→start，track 会随重启丢失（那是 window 变更的固有代价，非本路径）。
         """
         from dataclasses import replace
@@ -902,10 +931,6 @@ class PerceptionEngine(BasePerceptionEngine):
 
         old_omni_fps = self._config.input.omni_fps
         new_fps = adjust_fps_for_omni(self._base_fps, omni_fps)
-        self._config = replace(
-            self._config,
-            input=replace(self._config.input, omni_fps=omni_fps, fps=new_fps),
-        )
         # 构造期缓存 1：后续懒建的 tracking_service 拿新 fps。mock 模式 kwargs 恒为空
         # 且 factory 忽略 kwargs（返回无参 MockTrackingService），不塞 fps，与 __init__
         # 的 mock 分支保持对称，避免留下无消费者的孤儿 key。
@@ -919,6 +944,12 @@ class PerceptionEngine(BasePerceptionEngine):
         for eng in self._identity_engines.values():
             if eng is not None:
                 eng.set_engine_fps(new_fps)
+
+        # 派生配置应用成功后才公布生效帧率，途中失败可以用同一个值再试。
+        self._config = replace(
+            self._config,
+            input=replace(self._config.input, omni_fps=omni_fps, fps=new_fps),
+        )
 
         # 成功路径留痕：旧 rebuild 会经 _init_engine 打 fps 自动调整日志，改热更后运行时
         # 改 omni_fps 若无日志则运维无法确认新值是否真推到活跃引擎 / tracker。
@@ -1010,11 +1041,17 @@ class PerceptionEngine(BasePerceptionEngine):
         """query 路径专用:剔除无视频帧的 snapshot。
 
         判据比 realtime 的 ``_drop_empty_snapshots``(「两个模态都没有」)更严,因为 query
-        路径**没有 audio route**:``build_query_prompt`` 只产出 ``video_base64``,而
-        ``_encode_video`` 对零帧直接返回 ``(None, None)`` —— 音频只作为 mp4 音轨随视频走,
-        零帧时连它一起丢。``_build_messages`` 两个 key 都拿不到就一个媒体块都不加,且无
-        warning。留着零帧 snapshot 的唯一效果,是让模型拿着上一窗的 ``last_caption`` 去回答
-        「现在怎么样」——用户直接读到的一句听起来正常、但没有本窗画面依据的现场描述。
+        路径**没有 audio route**:video 模式下 ``build_query_prompt`` 只产出
+        ``video_base64``,而 ``_encode_video`` 对零帧直接返回 ``(None, None)`` —— 音频只作为
+        mp4 音轨随视频走,零帧时连它一起丢。``_build_messages`` 两个 key 都拿不到就一个媒体
+        块都不加,且无 warning。留着零帧 snapshot 的唯一效果,是让模型拿着上一窗的
+        ``last_caption`` 去回答「现在怎么样」——用户直接读到的一句听起来正常、但没有本窗画面
+        依据的现场描述。
+
+        image 模式下这道闸同样提前剔除零帧设备:``build_query_prompt`` 的图片路对缺帧 /
+        编码失败已就地降级成 text-only(不再抛错,见该函数),故零帧不会整轮失败;但提前剔除
+        能让「还有设备有画面」时正常走图片路,而不是让整房间退成 text-only。与 video 模式
+        口径一致:其余无帧设备被静默丢弃,有画面的设备照常参与。
 
         realtime 侧不能用这个判据:那边零帧+音频过闸有 audio route 接住,按无帧剔除会误杀
         拾音相机的纯音频感知。
@@ -1037,12 +1074,17 @@ class PerceptionEngine(BasePerceptionEngine):
         on_early_speeches: Callable[[list[Speech]], Awaitable[None]] | None = None,
         on_early_matched_rules: Callable[[list[MatchedRule]], Awaitable[None]] | None = None,
         on_early_suggestions: Callable[[list[Suggestion]], Awaitable[None]] | None = None,
+        trace_id: str | None = None,
+        device_trace_ids: dict[str, str] | None = None,
+        collect_flow_diagnostics: bool = False,
     ) -> RealtimePerceptionResult | None:
         """Run full engine batch pipeline with rule evaluation."""
         from miloco.perception.engine.pipeline import run_batch_pipeline
         from miloco.perception.engine.types import OmniContext, RuleCondition
 
         rules = rules or []
+        artifacts = get_event_artifacts()
+        scheduled_camera = artifacts is not None and artifacts.scheduled_camera
 
         if batch.empty:
             return None
@@ -1064,7 +1106,8 @@ class PerceptionEngine(BasePerceptionEngine):
 
         # 进入新一轮前先按 TTL 淘汰过期事件链
         now = time.monotonic()
-        for did in list(self._sugg_table.keys()):
+        source_did = batch.snapshots[0].device.did
+        for did in ([source_did] if scheduled_camera else list(self._sugg_table)):
             self._evict_expired_links(did, now)
 
         # Build per-device contexts with filtered rules（rules 按 device 维度精确筛选——
@@ -1087,10 +1130,7 @@ class PerceptionEngine(BasePerceptionEngine):
                 did = snapshot.device.did
                 dispatched = [
                     r for r in rules
-                    if not r.get("condition", {}).get("perceive_device_ids")
-                    or did in r["condition"]["perceive_device_ids"]
-                    # rule 绑物理 did（整台相机）时，命中该相机的任一通道。
-                    or _physical_did(did) in r["condition"]["perceive_device_ids"]
+                    if rule_selects_device(r.get("condition", {}).get("perceive_device_ids"), did)
                 ]
                 device_rule_map[did] = [r["id"] for r in dispatched]
                 device_rules = [
@@ -1140,6 +1180,9 @@ class PerceptionEngine(BasePerceptionEngine):
 
         # Run batch pipeline（通过 factory 回调懒加载 per-device tracking_service /
         # identity_engine，让 fused 模式下回灌路径打通）
+        frame_index = self._global_frame_index
+        if scheduled_camera:
+            frame_index = self._camera_frame_indices.get(source_did, frame_index)
         try:
             result = await run_batch_pipeline(
                 batch,
@@ -1153,12 +1196,15 @@ class PerceptionEngine(BasePerceptionEngine):
                 # 流式早出的 suggestion 经此闸门解析事件链（与 _merge_results 同一方法、
                 # 同一推理线程），心跳/重复抑制后才外发
                 assign_suggestion_link=self.assign_id_and_update_link,
-                frame_index_offset=self._global_frame_index,
+                frame_index_offset=frame_index,
                 gate_prev_frames=self._gate_prev_frames,
                 gate_last_visual_pass_ts=self._gate_last_visual_pass_ts,
                 gate_last_audio_pass_ts=self._gate_last_audio_pass_ts,
                 gate_hold_active=self._gate_hold_active,
                 gate_hold_started_at=self._gate_hold_started_at,
+                trace_id=trace_id,
+                device_trace_ids=device_trace_ids,
+                collect_flow_diagnostics=collect_flow_diagnostics,
             )
         except Exception as e:
             logger.error("Batch pipeline failed: %s", e, exc_info=True)
@@ -1167,7 +1213,13 @@ class PerceptionEngine(BasePerceptionEngine):
         # 推进全局帧序号——驱动 IdentityEngine recheck 周期与 dead-track GC
         # 增量按 downsample 后单窗口帧数估算（fps × period_sec），与 run_identity
         # 内部 ``frame_index_offset + len(gate_packet.frames)`` 语义对齐
-        self._global_frame_index += self._config.input.fps * self._config.input.period_sec
+        next_frame_index = frame_index + self._config.input.fps * self._config.input.period_sec
+        if scheduled_camera:
+            self._camera_frame_indices[source_did] = next_frame_index
+            if not artifacts.can_publish():
+                return RealtimePerceptionResult(skipped=True)
+        else:
+            self._global_frame_index = next_frame_index
 
         # Merge all rooms into a single RealtimePerceptionResult
         return self._merge_results(result, contexts, device_rule_map=device_rule_map)
@@ -1187,25 +1239,16 @@ class PerceptionEngine(BasePerceptionEngine):
         # （_encode_video_mp4 对空 audio 自动出纯视频 mp4）。
         self._strip_unauthorized_voice_audio(batch)
 
-        # 剥完音频后复检。query 路径跳过 gate 且没有 audio route，零帧 snapshot 只能在
-        # 这里挡——否则 build_query_prompt 无帧不加任何媒体块，变成拿纯文本（外加上一窗的
-        # last_caption）去回答"房间里现在怎么样"。判据用「有没有画面」而非 realtime 的
-        # 「两个模态都没有」，理由见 _drop_frameless_snapshots。
+        # 剥完音频后复检。query 跳过 gate 且依赖视频，先剔除无画面的 snapshot；
+        # 不能照搬 realtime 的「两个模态都没有」判据，理由见 _drop_frameless_snapshots。
         self._drop_frameless_snapshots(batch)
         if batch.empty:
             return OnDemandPerceptionResult(answer="")
 
         # query 路径 omni 仍是 per-room 一次（产品语义：用户问"房间"，答案单份），
         # 需要 per-room 的 last_caption 作为参考。``_last_captions`` 已改 per-device，
-        # 这里合成 per-room：**取 room 内第一个 snapshot 对应 device 的 caption**——
-        # 与 ``_encode_batch_video`` 的 "first device that has frames" 视频选取精准对齐
-        # （query 路径不走 gate filter，identity_packets 顺序 = snapshots 顺序，
-        # ``snapshots[0]`` 通常就是 ``_encode_batch_video`` 实际选中那个 device）。
-        #
-        # 为什么不拼接多 device caption：query 路径 omni 实际只看到首镜头视频（遗留
-        # degenerate，见 run_query_pipeline 的 Note 段）。若 last_caption 拼成多视角
-        # "设备0：xxx；设备1：yyy"，但视频里没有设备1的画面 → 文本与视觉信息不对称，
-        # 容易触发模型混乱或幻觉。等 query 路径修好多视频问题后再升级。
+        # 这里取 room 内首设备的 caption，不拼接未提供画面的其他设备描述。
+        # prompt builder 若实际编码了其他设备，会舍弃这份历史，避免跨镜头借用。
         per_room_last_caption: dict[str, str] = {}
         for room_name, snapshots in batch.by_room().items():
             if not snapshots:
@@ -1215,6 +1258,24 @@ class PerceptionEngine(BasePerceptionEngine):
             if cap:
                 per_room_last_caption[room_name] = cap
 
+        # 每次查询共用一份姓名快照；读库失败仍可按画面回答，不借其他文本补名。
+        name_lookup: dict[str, str] = {}
+        if self._identity_lib is not None:
+            try:
+                name_lookup = build_name_lookup(self._identity_lib.list_persons())
+            except Exception as exc:  # noqa: BLE001
+                # 不附带异常消息或堆栈，避免泄露身份库数据。
+                logger.warning(
+                    "Query name lookup failed; error_type=%s; continuing without member names",
+                    type(exc).__name__,
+                )
+
+        frame_indices = None
+        if self._camera_scheduling:
+            frame_indices = {
+                source.device.did: self._camera_frame_indices.get(source.device.did, self._global_frame_index)
+                for source in batch.snapshots
+            }
         try:
             results = await run_query_pipeline(
                 batch,
@@ -1224,13 +1285,20 @@ class PerceptionEngine(BasePerceptionEngine):
                 get_identity_engine=self._get_or_create_identity_engine,
                 last_captions=per_room_last_caption,
                 frame_index_offset=self._global_frame_index,
+                label_lookup=name_lookup,
+                **({"frame_indices": frame_indices} if frame_indices is not None else {}),
             )
         except Exception as e:
             logger.error("Query pipeline failed: %s", e, exc_info=True)
             return OnDemandPerceptionResult(answer="")
 
         # 与 realtime_perceive 保持一致地推进全局帧序号
-        self._global_frame_index += self._config.input.fps * self._config.input.period_sec
+        stride = self._config.input.fps * self._config.input.period_sec
+        if frame_indices is None:
+            self._global_frame_index += stride
+        else:
+            for did, index in frame_indices.items():
+                self._camera_frame_indices[did] = index + stride
 
         # Merge all room answers
         answers = [r.answer for r in results.values() if r.answer]
@@ -1274,6 +1342,7 @@ class PerceptionEngine(BasePerceptionEngine):
             skipped=all_skipped,
             timing=timing or None,
             device_rule_map=device_rule_map or {},
+            flow_diagnostics=result.flow_diagnostics,
         )
 
         for room_name, room_result in result.rooms.items():

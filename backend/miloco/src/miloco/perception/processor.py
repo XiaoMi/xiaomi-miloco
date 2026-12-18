@@ -13,6 +13,8 @@ import logging
 import re
 import time
 import uuid
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
 from miloco.config import get_settings
@@ -24,6 +26,13 @@ from miloco.observability.context import (
     set_trace_id,
 )
 from miloco.observability.metrics_client import get_metrics_client
+from miloco.observability.perception_flow import (
+    GraphStatus,
+    PerceptionFlowCycleDiagnostics,
+    PerceptionFlowSnapshotStore,
+    PerDeviceFlowDiagnostics,
+    bind_perception_flow_store,
+)
 from miloco.observability.types import (
     DecodeTrace,
     DeviceTraceRecord,
@@ -34,9 +43,19 @@ from miloco.observability.types import (
 from miloco.perception import omni_probe_registry
 from miloco.perception.client import PerceptionEngineProxy
 from miloco.perception.collect.collector import MultimodalCollector
+from miloco.perception.engine.config import OmniConfig
 from miloco.perception.engine.types import RealtimePerceptionResult
+from miloco.perception.inference_admission import (
+    InferenceAdmission,
+    InferenceAdmissionClosed,
+    InferenceDrainDeferred,
+)
 from miloco.perception.inference_worker import InferenceWorker
+from miloco.perception.per_camera_scheduler import PerCameraScheduler, RealtimeRules
 from miloco.perception.schema import (
+    CameraExitWaitFactory,
+    CameraWindowSource,
+    DeviceData,
     PerceptionBatch,
     PerceptionLatency,
     PerceptionLogEntry,
@@ -45,6 +64,8 @@ from miloco.perception.snapshot_context import OmniEventArtifacts
 from miloco.perception.types import OnDemandPerceptionResult
 
 logger = logging.getLogger("perf")
+
+_INFERENCE_DRAIN_TIMEOUT_S = 5.0
 
 
 def _ms_since(start: float) -> float:
@@ -72,7 +93,7 @@ _GATE_TOTAL_RE = re.compile(r"^gate_[^_]+_ms$")
 
 
 async def _run_omni_probe() -> None:
-    """OPEN_RECOVERABLE + backoff 到期时的自动探测协程。
+    """OPEN_*(RECOVERABLE backoff 到期 / CONFIG 慢周期到期)时的自动探测协程。
 
     走 mark_half_open → probe_omni(bypass before_call) → record_probe_result 三步。
     record_probe_result 会清 in-flight 位;探测本身异常也走一次失败记录,保证 in-flight
@@ -126,7 +147,7 @@ async def _run_omni_probe() -> None:
     except asyncio.CancelledError:
         # CancelledError 是 BaseException 子类,进不了 except Exception。
         # mark_half_open 后被 cancel (runner.stop / loop 关闭 / task.cancel 等) 若不复位,
-        # state 会卡在 HALF_OPEN:tick 只 arm OPEN_RECOVERABLE、before_call 短路一切、
+        # state 会卡在 HALF_OPEN:tick 只 arm OPEN_*(HALF_OPEN 不在其列)、before_call 短路一切、
         # retry_now 对 HALF_OPEN no-op → 永久卡死,只能重启进程。走一次
         # record_probe_result(fail, RECOVERABLE) 回落到 OPEN_RECOVERABLE 让 tick 接管;
         # 之后 re-raise 让 cancel 语义正确传播(task 状态标记为 cancelled)。
@@ -197,6 +218,10 @@ class PipelineProcessor:
         self._collector = collector
         self._perception_engine_proxy = perception_engine_proxy
         self._log_repo = log_repo
+        self._inference_admission = InferenceAdmission()
+        self._perception_engine_proxy.bind_inference_admission(self._inference_admission)
+        self._result_generation = 0
+        self._schedule_cutover_ms: int | None = None
         self._last_latency: PerceptionLatency | None = None
         self._last_batch: PerceptionBatch | None = None
         # SSE 订阅者队列 + 队列归属的 loop;由 events_router / metric stream 等通过
@@ -212,6 +237,12 @@ class PipelineProcessor:
 
         settings = get_settings()
         self._perf_enabled: bool = settings.perf.enabled
+        self._flow_store = PerceptionFlowSnapshotStore() if self._perf_enabled else None
+        if self._flow_store is not None:
+            bind_perception_flow_store(
+                self._flow_store,
+                process_started_at=int(time.time() * 1000),
+            )
 
     def try_reinit_engine(self, *, include_failed: bool = False) -> None:
         """补完前置条件后热重建引擎;非可恢复态幂等 no-op。
@@ -223,16 +254,32 @@ class PipelineProcessor:
         set_tierc_frame_provider 是 no-op,不重挂则 gate 关停时的 live 检测取帧会丢。
         """
         if self._perception_engine_proxy.try_reinit(include_failed=include_failed):
+            self.clear_flow_snapshots()
             self._perception_engine_proxy.set_tierc_frame_provider(
                 self._collector.peek_latest_frame
             )
 
+    @property
+    def perception_flow_store(self) -> PerceptionFlowSnapshotStore | None:
+        return getattr(self, "_flow_store", None)
+
+    def retain_flow_devices(self, device_ids: set[str]) -> None:
+        store = getattr(self, "_flow_store", None)
+        if store is not None:
+            store.retain_devices(device_ids)
+
+    def clear_flow_snapshots(self) -> None:
+        store = getattr(self, "_flow_store", None)
+        if store is not None:
+            store.clear()
+
     def drive_omni_probe(self) -> None:
         """tick 入口驱动 omni 熔断器自动探测。
 
-        三条件齐(state==OPEN_RECOVERABLE + backoff 到期 + 无 in-flight)时 fire-and-forget
-        spawn 一次 probe task;否则 sync 判断后立即返回。CLOSED 稳态开销 = 一次 sync 读,
-        可忽略。
+        三条件齐(state∈{OPEN_RECOVERABLE, OPEN_CONFIG} + 探测周期到期 + 无 in-flight)时
+        fire-and-forget spawn 一次 probe task;否则 sync 判断后立即返回。OPEN_CONFIG 走
+        固定慢周期(config_probe_interval_sec),是误判分类的逃生通道。CLOSED 稳态开销 =
+        一次 sync 读,可忽略。
 
         单飞位由熔断器内部维护(try_arm_probe 原子占位、record_probe_result 释放),
         并发 tick / 多相机 batch 场景下同一时刻只会有一个 probe in-flight。
@@ -328,6 +375,85 @@ class PipelineProcessor:
         except AttributeError:
             return None
 
+    @property
+    def accepting_inference(self) -> bool:
+        return self._inference_admission.accepting
+
+    @property
+    def inference_sealed(self) -> bool:
+        return self._inference_admission.sealed
+
+    def seal_inference(self) -> None:
+        self.retire_results()
+        self._inference_admission.seal()
+
+    def retire_results(self) -> None:
+        """Withdraw publication eligibility without cancelling engine work."""
+        self._result_generation += 1
+
+    @property
+    def inference_idle(self) -> bool:
+        return self._inference_admission.idle
+
+    async def get_realtime_rules(self) -> RealtimeRules:
+        return await self._perception_engine_proxy.get_realtime_rules()
+
+    def set_camera_scheduler(
+        self, adapter: CameraWindowSource | None, wake: Callable[[], None]
+    ) -> PerCameraScheduler | None:
+        self.retire_results()
+        cutover_ms = self._schedule_cutover_ms = time.monotonic_ns() // 1_000_000
+        self._perception_engine_proxy.set_camera_scheduling(adapter is not None)
+        if adapter is None:
+            return None
+
+        settings = get_settings().perception
+        omni_timeout_s = (settings.engine.get("omni") or {}).get("timeout") or OmniConfig.timeout
+        timeout_s = max(15.0, float(omni_timeout_s) + settings.collect.window_size)
+
+        async def infer(
+            window: DeviceData, can_publish: Callable[[], bool], rules: RealtimeRules,
+            camera_exit_wait: CameraExitWaitFactory,
+        ) -> None:
+            if window.window_start_ms < cutover_ms:
+                return
+            current_run = self._publication_guard()
+
+            def may_publish() -> bool:
+                return current_run() and can_publish()
+
+            async with get_monitor().track_async(NodeName.PROCESSOR, "realtime") as handle:
+                await self._process_realtime_inner(
+                    handle, can_publish=may_publish, camera_window=window, window_rules=rules,
+                    camera_exit_wait=camera_exit_wait,
+                )
+
+        return PerCameraScheduler(
+            adapter, self._inference_admission, infer, wake,
+            capacity=settings.schedule.max_concurrent_cameras,
+            timeout_s=timeout_s,
+        )
+
+    def _publication_guard(self) -> Callable[[], bool]:
+        generation = self._result_generation
+
+        def can_publish() -> bool:
+            return generation == self._result_generation
+
+        return can_publish
+
+    @asynccontextmanager
+    async def drain_inference(
+        self, *, allow_sealed: bool = False, bounded: bool = True, wait_seconds: float | None = None
+    ) -> AsyncIterator[None]:
+        timeout_s = wait_seconds if wait_seconds is not None else _INFERENCE_DRAIN_TIMEOUT_S
+        if not bounded:
+            timeout_s = None
+        async with self._inference_admission.drain(timeout_s, allow_sealed=allow_sealed) as drained:
+            if not drained:
+                raise InferenceDrainDeferred("stop_deferred: perception inference is still running")
+            yield
+
     async def close(self) -> None:
         """关闭底层 perception engine proxy(含 IdentityEngine dispatcher 等资源)。
 
@@ -336,15 +462,23 @@ class PipelineProcessor:
         (runner.shutdown 已有 try/except logger.error 包装)。
         """
         get_monitor().set_lifecycle(NodeName.PROCESSOR, Lifecycle.STOPPED)
+        self.clear_flow_snapshots()
         await self._perception_engine_proxy.close()
 
     async def stop_to_unconfigured(self) -> None:
         """软停底层引擎(删当前生效模型→回未配态),保留 tick 自愈循环。透传 proxy。"""
+        self.clear_flow_snapshots()
         await self._perception_engine_proxy.stop_to_unconfigured()
+        self.clear_flow_snapshots()
 
     async def apply_omni_fps(self, omni_fps: int) -> None:
         """运行时热更 omni_fps（含顶起的 tracker fps），免重建引擎。透传 proxy。"""
         await self._perception_engine_proxy.apply_omni_fps(omni_fps)
+
+    @property
+    def omni_fps_effective(self) -> int | None:
+        engine = self._perception_engine_proxy.perception_engine
+        return engine.get_input_config().omni_fps if engine is not None else None
 
     @property
     def last_batch(self) -> PerceptionBatch | None:
@@ -411,15 +545,45 @@ class PipelineProcessor:
                     should continue draining remaining windows).
             None — no data available to process (buffer empty).
         """
-        async with get_monitor().track_async(NodeName.PROCESSOR, "realtime") as _proc_h:
-            return await self._process_realtime_inner(_proc_h)
+        can_publish = self._publication_guard()
+        try:
+            return await self._inference_admission.run(lambda: self._process_realtime(can_publish))
+        except InferenceAdmissionClosed:
+            return None
 
-    async def _process_realtime_inner(self, _proc_h=None) -> RealtimePerceptionResult | None | bool:
+    async def _process_realtime(
+        self, can_publish: Callable[[], bool],
+    ) -> RealtimePerceptionResult | None | bool:
+        async with get_monitor().track_async(NodeName.PROCESSOR, "realtime") as _proc_h:
+            return await self._process_realtime_inner(_proc_h, can_publish=can_publish)
+
+    async def _process_realtime_inner(
+        self, _proc_h=None, *, can_publish: Callable[[], bool] | None = None,
+        camera_window: DeviceData | None = None,
+        window_rules: RealtimeRules | None = None,
+        camera_exit_wait: CameraExitWaitFactory | None = None,
+    ) -> RealtimePerceptionResult | None | bool:
+        if can_publish is not None and not can_publish():
+            return None
         t_cycle = time.monotonic()
 
         # 1. Drain all active devices into a batch (consuming from buffers)
         t = time.monotonic()
-        batch = self._collector.collect_batch(drain=True)
+        if camera_window is None:
+            batch = self._collector.collect_batch(drain=True)
+        else:
+            batch = self._collector.batch_from_windows([camera_window])
+        if camera_window is None and self._schedule_cutover_ms is not None and not batch.empty:
+            windows = [
+                window for window in batch.devices.values()
+                if window.window_start_ms >= self._schedule_cutover_ms
+            ]
+            if not windows:
+                if _proc_h is not None:
+                    _proc_h.skip_rolling()
+                return False
+            if len(windows) != batch.device_count:
+                batch = self._collector.batch_from_windows(windows)
         collect_ms = _ms_since(t)
 
         if batch.empty:
@@ -435,6 +599,9 @@ class PipelineProcessor:
 
         # 给整个 cycle 绑定 trace_id,cycle 内所有 publish_event / push_omni_trace 自动关联
         trace_id = str(uuid.uuid4())
+        device_trace_ids = {
+            device_id: str(uuid.uuid4()) for device_id in batch.devices
+        }
         cycle_start_unix_ms = int(time.time() * 1000)
         trace_token = set_trace_id(trace_id)
 
@@ -456,14 +623,29 @@ class PipelineProcessor:
             # artifacts.clips value 是 (bytes, kind) — kind ∈ {"mp4","m4a"} 区分视频/
             # audio-only 路径,持久化层据此选 clip.mp4 / clip.m4a 扩展名 + Content-Type.
             # artifacts.trace 由 omni HTTP 调用 finally 填入,随 clip 一起落到 event_dir.
-            from miloco.perception.snapshot_context import OmniEventArtifacts
-
-            artifacts = OmniEventArtifacts()
+            artifacts = OmniEventArtifacts(
+                publication_guard=can_publish, scheduled_camera=camera_window is not None,
+                camera_exit_wait=camera_exit_wait,
+            )
+            schedule_args = {"window_rules": window_rules} if window_rules is not None else {}
             try:
-                result, early_sent_contents, early_sent_rule_ids, early_sent_sugg_ids = await self._perception_engine_proxy.realtime_perceive(
-                    batch, artifacts=artifacts
+                (
+                    result,
+                    early_sent_contents,
+                    early_sent_rule_ids,
+                    early_sent_sugg_ids,
+                    cycle_event_id,
+                ) = await self._perception_engine_proxy.realtime_perceive(
+                    batch,
+                    artifacts=artifacts,
+                    trace_id=trace_id,
+                    device_trace_ids=device_trace_ids,
+                    collect_flow_diagnostics=self._flow_store is not None,
+                    **schedule_args,
                 )
             except Exception as e:
+                if not artifacts.can_publish():
+                    return None
                 logger.error("[processor] 实时感知失败 | %s", e, exc_info=True)
                 # 系统级失败也要留 trace,否则 dashboard 上 cycle 数缺失,问题不可见。
                 # cycle_error_msg 标记"这是异常 cycle",前端列表可红字提示。
@@ -476,11 +658,23 @@ class PipelineProcessor:
                         collect_ms=collect_ms,
                         t_cycle=t_cycle,
                         exc=e,
+                        device_trace_ids=device_trace_ids,
+                    )
+                    self._merge_failed_flow_snapshot(
+                        trace_id,
+                        cycle_start_unix_ms,
+                        batch,
+                        device_trace_ids,
+                        e,
                     )
                 return False  # data consumed but failed — caller should continue
 
+            if not artifacts.can_publish():
+                return None
             if not result:
                 return False  # data consumed but skipped — caller should continue
+
+            self._merge_flow_snapshot(result.flow_diagnostics, batch)
 
             # 3. Build log entry and store (skip if all rooms were gated)
             log_ms = 0.0
@@ -504,13 +698,29 @@ class PipelineProcessor:
             # 同 batch 内空字节的 device 被过滤掉(payload[0] 真值判).
             if result.skipped:
                 artifacts.clips.clear()
+                artifacts.image_frames.clear()
+                artifacts.image_audio.clear()
             else:
                 artifacts.clips = {
                     did: payload
                     for did, payload in artifacts.clips.items()
                     if payload[0]
                 }
-            device_ids = list(artifacts.clips.keys())
+                artifacts.image_frames = {
+                    did: frames
+                    for did, frames in artifacts.image_frames.items()
+                    if frames
+                }
+                artifacts.image_audio = {
+                    did: audio
+                    for did, audio in artifacts.image_audio.items()
+                    if audio
+                }
+            device_ids = sorted(
+                set(artifacts.clips)
+                | set(artifacts.image_frames)
+                | set(artifacts.image_audio)
+            )
 
             await self._perception_engine_proxy.handle_realtime_perception_result(
                 result,
@@ -519,7 +729,12 @@ class PipelineProcessor:
                 early_sent_sugg_ids=early_sent_sugg_ids,
                 device_ids=device_ids,
                 artifacts=artifacts,
+                # 本 cycle 事件行的 id:两条规则判定路径与落库共用它,动作台账据此
+                # 挂回事件行(见 handle_realtime_perception_result 的说明)。
+                cycle_event_id=cycle_event_id,
             )
+            if not artifacts.can_publish():
+                return None
 
             # --- Assemble latency report from result.timing ---
             if self._perf_enabled:
@@ -608,6 +823,7 @@ class PipelineProcessor:
                     timing=timing,
                     stream_lag_ms=stream_lag_ms,
                     error_code=result.error_code,
+                    device_trace_ids=device_trace_ids,
                 )
 
             # Report window duration for node monitor RTF calculation
@@ -635,6 +851,7 @@ class PipelineProcessor:
         stream_lag_ms: float,
         error_code: str | None = None,
         cycle_error_msg: str | None = None,
+        device_trace_ids: dict[str, str] | None = None,
     ) -> None:
         """从 timing dict 还原 per-device records,聚合后入异步队列。
 
@@ -670,8 +887,14 @@ class PipelineProcessor:
             # 复用 pipeline 在 set_device_context 之前生成的同一把 UUID,
             # 让 traces_device 行有稳定 device_trace_id。gate 全失败导致 timing
             # 整体缺失时 fallback 新 UUID 保证 PRIMARY KEY 非空。
-            dt_raw = timing.get(f"_device_trace_id_{did}")
-            dt_id = dt_raw if isinstance(dt_raw, str) and dt_raw else str(uuid.uuid4())
+            dt_raw = (
+                device_trace_ids.get(did)
+                if device_trace_ids is not None
+                else timing.get(f"_device_trace_id_{did}")
+            )
+            if not isinstance(dt_raw, str) or not dt_raw:
+                dt_raw = str(uuid.uuid4())
+            dt_id = dt_raw
 
             # gate 真实评估的打分。pipeline 正常路径下两个 key 都有值;
             # on-demand bypass / 系统异常 fallback 路径 timing 缺这两个 key,
@@ -749,6 +972,7 @@ class PipelineProcessor:
         collect_ms: float,
         t_cycle: float,
         exc: BaseException,
+        device_trace_ids: dict[str, str],
     ) -> None:
         """非 OmniError 异常路径下的最小 trace,只填能算出的字段。
 
@@ -783,10 +1007,95 @@ class PipelineProcessor:
             cycle_start_unix_ms=cycle_start_unix_ms,
             batch=batch,
             latency=latency,
-            timing={},
+            timing={
+                f"_device_trace_id_{did}": device_trace_ids[did]
+                for did in batch.devices
+            },
             stream_lag_ms=stream_lag_ms,
             cycle_error_msg=error_msg,
+            device_trace_ids=device_trace_ids,
         )
+
+    def _merge_flow_snapshot(
+        self,
+        cycle: PerceptionFlowCycleDiagnostics | None,
+        batch: PerceptionBatch,
+    ) -> None:
+        if self._flow_store is None or cycle is None:
+            return
+        active_ids = set(self._collector.get_all_active_sources())
+        self._flow_store.retain_devices(active_ids)
+        active_diagnostics = {
+            did: diagnostics
+            for did, diagnostics in cycle.devices.items()
+            if did in active_ids
+        }
+        for did, diagnostics in active_diagnostics.items():
+            data = batch.devices.get(did)
+            if data is None:
+                continue
+            diagnostics.last_drain_observed_at = data.last_drain_observed_at
+            diagnostics.last_drain_ready_depth_before = (
+                data.last_drain_ready_depth_before
+            )
+            diagnostics.last_drain_ready_depth_after = data.last_drain_ready_depth_after
+            diagnostics.dropped_windows_count = data.dropped_windows
+            diagnostics.overflow_count = data.overflow_count
+            diagnostics.max_buffer_depth = data.max_buffer_depth
+            diagnostics.last_overflow_action = data.last_overflow_action
+            if data.dropped_windows and diagnostics.status is GraphStatus.OK:
+                diagnostics.status = GraphStatus.BACKPRESSURE
+        self._flow_store.merge_cycle(
+            cycle.cycle_id,
+            cycle.observed_at,
+            active_diagnostics,
+        )
+
+    def _merge_failed_flow_snapshot(
+        self,
+        trace_id: str,
+        observed_at: int,
+        batch: PerceptionBatch,
+        device_trace_ids: dict[str, str],
+        exc: BaseException,
+    ) -> None:
+        if self._flow_store is None:
+            return
+        active_ids = set(self._collector.get_all_active_sources())
+        self._flow_store.retain_devices(active_ids)
+        devices: dict[str, PerDeviceFlowDiagnostics] = {}
+        for did, data in batch.devices.items():
+            if did not in active_ids:
+                continue
+            frames = data.get_bgr_frames()
+            height, width = frames[0].shape[:2] if frames else (None, None)
+            devices[did] = PerDeviceFlowDiagnostics(
+                device_id=did,
+                room_name=data.meta.room_name,
+                trace_id=trace_id,
+                device_trace_id=device_trace_ids[did],
+                observed_at=observed_at,
+                status=GraphStatus.ERROR,
+                source_width=width,
+                source_height=height,
+                source_frame_count=len(data.video),
+                source_window_duration_ms=float(
+                    data.window_end_unix_ms - data.window_start_unix_ms
+                ),
+                last_drain_observed_at=data.last_drain_observed_at,
+                last_drain_ready_depth_before=data.last_drain_ready_depth_before,
+                last_drain_ready_depth_after=data.last_drain_ready_depth_after,
+                dropped_windows_count=data.dropped_windows,
+                overflow_count=data.overflow_count,
+                max_buffer_depth=data.max_buffer_depth,
+                last_overflow_action=data.last_overflow_action,
+                gate_status=GraphStatus.UNKNOWN,
+                identity_status=GraphStatus.UNKNOWN,
+                omni_status=GraphStatus.UNKNOWN,
+                error_stage="pipeline",
+                error_code=type(exc).__name__,
+            )
+        self._flow_store.merge_cycle(trace_id, observed_at, devices)
 
     async def process_on_demand(
         self, dids: list[str] | None, query: str
@@ -797,6 +1106,19 @@ class PipelineProcessor:
         2. Run perception_engine_proxy.on_demand_perceive(batch, query) for fusion inference
         3. Return (result, artifacts) — artifacts contain clips + omni trace
         """
+        can_publish = self._publication_guard()
+
+        async def infer():
+            if not can_publish():
+                return None
+            return await self._process_on_demand(dids, query)
+
+        result = await self._inference_admission.run(infer)
+        return result if can_publish() else None
+
+    async def _process_on_demand(
+        self, dids: list[str] | None, query: str
+    ) -> tuple[OnDemandPerceptionResult, OmniEventArtifacts] | None:
         async with get_monitor().track_async(NodeName.PROCESSOR, "on_demand") as _proc_h:
             # Peek without consuming — realtime pipeline still needs this data
             batch = self._collector.collect_batch(dids, drain=False)
@@ -827,6 +1149,16 @@ class PipelineProcessor:
                 did: (clip_bytes, kind)
                 for did, (clip_bytes, kind) in artifacts.clips.items()
                 if clip_bytes
+            }
+            artifacts.image_frames = {
+                did: frames
+                for did, frames in artifacts.image_frames.items()
+                if frames
+            }
+            artifacts.image_audio = {
+                did: audio
+                for did, audio in artifacts.image_audio.items()
+                if audio
             }
 
             return result, artifacts
