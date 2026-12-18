@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 import sqlite3
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -83,6 +84,9 @@ class MetricsClient:
     def __init__(self, db_path: Path | str, queue_maxsize: int = 4096) -> None:
         self._db_path = Path(db_path)
         self._queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=queue_maxsize)
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._publish_lock = threading.Lock()
+        self._accepting = True
         self._worker: asyncio.Task | None = None
         self._conn: sqlite3.Connection | None = None
         self._stop = asyncio.Event()
@@ -93,11 +97,17 @@ class MetricsClient:
         self._conn = connect(self._db_path)
         init_schema(self._conn)
         self._stop.clear()
+        self._loop = asyncio.get_running_loop()
+        with self._publish_lock:
+            self._accepting = True
         self._worker = asyncio.create_task(self._run_worker())
 
     async def stop(self) -> None:
         if self._worker is None:
             return
+        with self._publish_lock:
+            self._accepting = False
+        await asyncio.sleep(0)
         self._stop.set()
         await self._queue.put(None)
         try:
@@ -112,11 +122,13 @@ class MetricsClient:
     async def flush(self) -> None:
         """触发立即 commit + 等所有 in-flight job 完成(仅供测试与 shutdown 使用)。
 
-        投递 _FLUSH_SENTINEL 让 worker 结束当前凑批并立即 commit,
+        先让已调度的跨线程入队回调执行,再投递 _FLUSH_SENTINEL,
+        让 worker 结束当前凑批并立即 commit,
         然后等 queue 排空 + 当前 batch 的 task_done 全部调用完毕。
         """
         if self._worker is None or self._worker.done():
             return
+        await asyncio.sleep(0)
         await self._queue.put(_FLUSH_SENTINEL)
         await self._queue.join()
 
@@ -155,6 +167,25 @@ class MetricsClient:
         ))
 
     def _enqueue(self, job: Any) -> None:
+        with self._publish_lock:
+            if not self._accepting:
+                logger.warning("metrics client stopped; dropping job %r", type(job).__name__)
+                return
+            loop = self._loop
+            if loop is not None:
+                try:
+                    current_loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    current_loop = None
+                if current_loop is not loop:
+                    try:
+                        loop.call_soon_threadsafe(self._enqueue_nowait, job)
+                    except RuntimeError:
+                        logger.warning("metrics event loop closed; dropping job %r", type(job).__name__)
+                    return
+            self._enqueue_nowait(job)
+
+    def _enqueue_nowait(self, job: Any) -> None:
         try:
             self._queue.put_nowait(job)
         except asyncio.QueueFull:
