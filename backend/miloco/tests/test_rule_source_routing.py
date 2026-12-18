@@ -198,3 +198,18 @@ async def test_effectively_enabled_rules_still_include_iot_rules(monkeypatch):
     svc._runner = type("N", (), {"is_task_paused": staticmethod(lambda _t: False)})()
 
     assert [r.id for r in await svc.get_effectively_enabled_rules()] == ["r-iot"]
+
+
+@pytest.mark.asyncio
+async def test_broadcast_manual_trigger_does_not_latch_rule(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    rule = _rule(dids=[])
+    runner = _runner([rule], monkeypatch)
+    fire = AsyncMock()
+    monkeypatch.setattr(runner, "_fire", fire)
+    await runner.trigger_rule(rule.id)
+    fire.assert_awaited_once()
+    assert fire.await_args.args[2] == ["manual"]
+    state = runner._state.get(rule.id)
+    assert state is None or ("manual" not in state.sources and not state.last_rule_state)
