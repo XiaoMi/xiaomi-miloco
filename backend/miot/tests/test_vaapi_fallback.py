@@ -4,8 +4,9 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from miot import decoder as module
 from miot.types import MIoTCameraCodec, MIoTCameraFrameData, MIoTCameraFrameType
+
+from miot import decoder as module
 
 pytestmark = pytest.mark.unit
 
