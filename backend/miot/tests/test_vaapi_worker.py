@@ -147,3 +147,63 @@ def test_no_input_does_not_misclassify_idle_decoder_as_failed(monkeypatch):
     worker._watch()
     worker._process.kill.assert_not_called()
     assert worker._error is None
+
+
+@pytest.mark.parametrize(
+    ("hevc", "header", "other"),
+    [(False, b"\x67", b"\x65"), (True, b"\x42", b"\x26")],
+)
+def test_parameter_scan_preserves_mixed_start_codes_and_last_parameter(
+    hevc, header, other
+):
+    payload = b"\x00\x00\x01" + header + b"old"
+    payload += b"\x00\x00\x00\x01" + other + b"slice" * 8192
+    payload += b"\x00\x00\x01" + header + b"new"
+    kind = 33 if hevc else 7
+    assert vaapi._parameter_sets(payload, hevc=hevc) == {kind: header + b"new"}
+
+
+def test_invalid_output_timestamp_does_not_block_following_frame(monkeypatch):
+    worker = object.__new__(vaapi.FFmpegVAAPIDecoder)
+    worker._stop = threading.Event()
+    worker._lock = threading.Lock()
+    worker._progress = 1
+    worker._stats = Counter()
+    worker._pending = OrderedDict({10: ("metadata", 2)})
+    worker._delivery = Mock()
+    worker._process = Mock()
+    valid = SimpleNamespace(pts=10, time_base=vaapi.Fraction(1, 1000))
+
+    def frames():
+        yield SimpleNamespace(pts=None, time_base=valid.time_base)
+        yield SimpleNamespace(pts=10, time_base=None)
+        assert worker._progress == 1
+        yield valid
+        worker._stop.set()
+
+    output = Mock()
+    output.decode.side_effect = lambda **kwargs: frames()
+    container = Mock()
+    container.__enter__ = Mock(return_value=output)
+    container.__exit__ = Mock(return_value=False)
+    monkeypatch.setattr(vaapi.av, "open", Mock(return_value=container))
+    worker._read()
+    worker._delivery.offer.assert_called_once_with(valid, "metadata", received_at=2)
+    assert worker._stats["output_invalid_timestamp"] == 2
+    assert not worker._pending
+
+
+def test_worker_exit_reports_return_code_without_stderr():
+    worker = object.__new__(vaapi.FFmpegVAAPIDecoder)
+    worker._stop = Mock()
+    worker._stop.wait.return_value = False
+    worker._lock = threading.Lock()
+    worker._pending = {}
+    worker._error = None
+    worker._stderr_tail = b""
+    worker._process = Mock()
+    worker._process.poll.return_value = 9
+    worker._process.stderr.read.return_value = b""
+    worker._watch()
+    assert isinstance(worker._error, vaapi.HardwareWorkerError)
+    assert "code 9" in str(worker._error)

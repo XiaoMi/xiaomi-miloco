@@ -20,6 +20,7 @@ import threading
 import time
 from collections import Counter, OrderedDict
 from fractions import Fraction
+from itertools import chain
 from pathlib import Path
 
 import av
@@ -27,15 +28,26 @@ import av
 from .flow import LatestFrameDelivery
 from .types import MIoTCameraCodec
 
+_ANNEX_B_START = re.compile(b"\x00\x00(?:\x00)?\x01")
+_PACKET_TIME_BASE = Fraction(1, 1000)
+
 
 def _parameter_sets(payload, hevc=False):
+    # Only copy parameter NALs. Video slices can be much larger and are
+    # already retained by the packet that will be passed to the muxer.
+    starts = _ANNEX_B_START.finditer(payload)
+    offset = 0
+    kinds = (32, 33, 34) if hevc else (7, 8)
     result = {}
-    for nal in re.split(b"\x00\x00(?:\x00)?\x01", payload):
-        if not nal:
-            continue
-        kind = (nal[0] >> 1) & 63 if hevc else nal[0] & 31
-        if kind in ((32, 33, 34) if hevc else (7, 8)):
-            result[kind] = nal
+    for marker in chain(starts, (None,)):
+        end = marker.start() if marker is not None else len(payload)
+        if offset < end:
+            header = payload[offset]
+            kind = (header >> 1) & 63 if hevc else header & 31
+            if kind in kinds:
+                result[kind] = payload[offset:end]
+        if marker is not None:
+            offset = marker.end()
     return result
 
 
@@ -162,7 +174,7 @@ class FFmpegVAAPIDecoder:
             self._stream = self._mux.add_stream_from_template(
                 self._template.streams.video[0]
             )
-            self._stream.time_base = Fraction(1, 1000)
+            self._stream.time_base = _PACKET_TIME_BASE
             self._delivery = LatestFrameDelivery(self._deliver)
             self._reader = threading.Thread(target=self._read, name="vaapi-frames")
             self._watcher = threading.Thread(target=self._watch, name="vaapi-watch")
@@ -209,7 +221,7 @@ class FFmpegVAAPIDecoder:
             raise RuntimeError("Video parameters changed; software decoder required")
         packet = av.Packet(data.data)
         packet.stream = self._stream
-        packet.time_base = Fraction(1, 1000)
+        packet.time_base = _PACKET_TIME_BASE
         packet.pts = packet.dts = pts
         begin = time.monotonic()
         try:
@@ -234,9 +246,14 @@ class FFmpegVAAPIDecoder:
                 for frame in output.decode(video=0):
                     if self._stop.is_set():
                         break
-                    self._progress = time.monotonic()
                     self._stats["output_frames"] += 1
+                    if frame.pts is None or not frame.time_base:
+                        # One malformed frame should not tear down good frames
+                        # that follow. It does not reset the output watchdog.
+                        self._stats["output_invalid_timestamp"] += 1
+                        continue
                     pts = round(frame.pts * frame.time_base * 1000)
+                    self._progress = time.monotonic()
                     with self._lock:
                         entry = self._pending.pop(pts, None)
                         while self._pending and next(iter(self._pending)) < pts:
@@ -303,10 +320,16 @@ class FFmpegVAAPIDecoder:
                 self._last_report = now
             with self._lock:
                 waiting = bool(self._pending)
-            if self._process.poll() is not None:
-                self._error = RuntimeError(self._stderr_tail.decode(errors="replace"))
+            returncode = self._process.poll()
+            if returncode is not None and self._error is None:
+                detail = self._stderr_tail.decode(errors="replace").strip()
+                self._error = HardwareWorkerError(
+                    f"VA-API worker exited with code {returncode}"
+                    + (f": {detail}" if detail else "")
+                )
             elif (
-                waiting
+                self._error is None
+                and waiting
                 and now - self._progress > self._timeout
                 and now - getattr(self, "_last_input", now) < min(1, self._timeout / 2)
             ):
