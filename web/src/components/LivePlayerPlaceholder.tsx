@@ -14,6 +14,7 @@ import { useEscClose } from "@/hooks/useEscClose";
 
 interface Props {
   connected?: boolean;
+  natBlocked?: boolean;
   cameraName: string;
   roomName?: string;
   cameraDid: string;
@@ -27,6 +28,7 @@ interface Props {
 
 export function LivePlayerPlaceholder({
   connected = true,
+  natBlocked = false,
   cameraName,
   roomName,
   cameraDid,
@@ -173,7 +175,7 @@ export function LivePlayerPlaceholder({
               allow="autoplay"
               onLoad={() => setSmallLoaded(true)}
             />
-            {!smallLoaded && !useFixed && (
+            {!smallLoaded && !useFixed && !natBlocked && (
               <div className="absolute inset-0 flex items-center justify-center text-text-tertiary text-caption pointer-events-none">
                 {t("devices.loadingStream")}
               </div>
@@ -193,7 +195,7 @@ export function LivePlayerPlaceholder({
             {roomName}
           </div>
         )}
-        {!disabled && !useFixed && (
+        {!disabled && !useFixed && !natBlocked && (
           <div className="absolute right-3 bottom-3 inline-flex items-center gap-1.5 px-2 py-1 rounded-md bg-black/40 text-white text-caption pointer-events-none z-10">
             {connected ? (
               <><span className="w-1.5 h-1.5 rounded-full bg-success animate-pulse" />LIVE</>

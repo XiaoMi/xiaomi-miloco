@@ -924,6 +924,7 @@ function CamCardWithToggle({
       <div className="relative">
         <LivePlayerPlaceholder
           connected={cam.connected}
+          natBlocked={cam.streamError === "cross_subnet_nat"}
           cameraName={cam.name}
           roomName={cam.roomName}
           cameraDid={cam.did}
