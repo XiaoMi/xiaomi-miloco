@@ -96,6 +96,25 @@ describe("temporary camera stream recovery", () => {
     vi.advanceTimersByTime(1000);
     expect(page.sockets).toHaveLength(2);
   });
+  it("returns to the first retry delay after displaying a frame", async () => {
+    const page = boot();
+    page.sockets[0].disconnect();
+    vi.advanceTimersByTime(1000);
+    const socket = page.sockets[1];
+    socket.open();
+    socket.message(JSON.stringify({ type: "init", codec: "h264" }));
+    const frame = new Uint8Array(32);
+    frame[0] = 1;
+    frame.set([0, 0, 0, 1, 0x67, 0x42, 0, 0x1e, 0, 0, 1, 0x65], 16);
+    socket.message(frame.buffer);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(page.get("loading").classList.contains("hidden")).toBe(true);
+    socket.disconnect();
+    vi.advanceTimersByTime(999);
+    expect(page.sockets).toHaveLength(2);
+    vi.advanceTimersByTime(1);
+    expect(page.sockets).toHaveLength(3);
+  });
   it("backs off across successful handshakes without frames", () => {
     const { sockets } = boot();
     for (const delay of [1000, 2000, 4000, 8000, 16000, 30000]) {
