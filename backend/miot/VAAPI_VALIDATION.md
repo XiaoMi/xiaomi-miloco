@@ -24,5 +24,14 @@ Current cgroup memory was approximately 2.47 GiB, higher than the short A/B mean
 ## Validation already completed before deployment
 Ruff, SDK unit tests, H.264 and HEVC device regressions, wheel build and diff checks passed in the timestamp deployment validation. Tests include slow consumers, bounded pending frames, idle safety, runtime recovery/fallback, sampling changes and timestamp-reset recovery. Deployment-specific camera IDs and allowlists are excluded from this change.
 
+## On-device regression, 2026-12-21
+
+At `c02f87a4`, the VA-API device and slow-consumer suites passed on an Intel
+J3160 with the i965 driver for both H.264 (6/6) and HEVC (6/6). Each input was
+a synthetic 640x360 testsrc2 stream at 15 fps with 120 frames, a 15-frame
+keyframe interval and no B-frames. The tests used the SDK from the PR branch.
+These short runs cover both codec paths. They do not measure sustained memory
+use or compare equivalent workloads across four live cameras.
+
 ## Next acceptance work
 Explain video-parameter fallback and test keyframe reinitialization for compatible new parameters; collect matched per-camera input/output work; sample longer memory trends. Keep this PR draft. Handle WebUI subscription lifetime separately.
