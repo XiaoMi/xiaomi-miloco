@@ -77,6 +77,8 @@ interface Props {
   activeHomeId?: string;
   /** 事件初始页仍在加载。App 现无条件挂载本组件(让动作流独立于事件加载态),事件到达后
    *  经 setEvents 合并;加载中在事件区顶部显一条内联提示,不阻断动作流。 */
+  /** Own initial and filtered requests instead of using a parent preload. */
+  ownEventRequests?: boolean;
   eventsLoading?: boolean;
   /** 事件初始页加载失败——内联提示 + 重试,同样不阻断动作流。 */
   eventsError?: Error | null;
@@ -214,6 +216,7 @@ export function ActivityFeed({
   homeId,
   activeHomeId,
   eventsLoading,
+  ownEventRequests = false,
   eventsError,
   onRetryEvents,
   onDemandLogs: initialOdLogs,
@@ -475,7 +478,7 @@ export function ActivityFeed({
   // 之后每次 SSE 重连的补漏都被在途守卫静默跳过(而跳过路径不碰旗),本 PR 要修的
   // "事件悄悄不见"又回来了,且全量视图不翻页时没有任何自愈路径。
   useEffect(() => {
-    if (!filterActive) {
+    if (!filterActive && !ownEventRequests) {
       ++fetchGenRef.current; // 作废可能仍在途的 filtered fetch
       fetchInFlightRef.current = false; // 被作废那代不会替我们收旗(同上)
       setLoading(false);
@@ -486,14 +489,14 @@ export function ActivityFeed({
       setFetchError(null);
     }
     // filterActive 时 ignore initial 变化 — 由 filter useEffect 主导
-  }, [initial, homeId, filterActive]);
+  }, [initial, homeId, filterActive, ownEventRequests]);
 
   // filter 变化时主动拉取(homeId 也走这里)
   useEffect(() => {
-    if (!filterActive) return; // 未筛选时由 prop sync useEffect 接管
+    if (!filterActive && !ownEventRequests) return;
     fetchPage({ mode: "replace", pageOffset: 0 });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [appliedSince, appliedBefore, homeId]);
+  }, [appliedSince, appliedBefore, homeId, ownEventRequests]);
 
   // SSE:实时事件流.
   // M7 仍订阅 + 越界丢弃;M6 dedup → merge;S6 visibility 守 + onopen reload.
@@ -640,6 +643,9 @@ export function ActivityFeed({
    *  它走。两处置顶顺序一旦相反(文字跟 App 层、按钮重发组件内的),双失败时点「重试」会像
    *  没反应 —— 第一次点只清掉 fetchError,文案纹丝不动,得再点一次。 */
   const bannerError = fetchError ?? eventsError?.message ?? null;
+  // When action rows are already visible, the centered loading hint is hidden.
+  const loadingEventsWithActions =
+    ownEventRequests && showEvents && loading && events.length === 0 && rows.length > 0;
   /** 事件 banner 的重试入口,与 bannerError 同源:fetchError → 重发带筛选的那次请求
    *  (App.tsx 的 `listActivity(homeId)` 不带筛选,修不了筛选视图的失败);否则用 App 层
    *  传下来的。**按钮的门槛是 `bannerError &&`** —— 加载态 bannerError 为空,于是不会出现
@@ -896,7 +902,7 @@ export function ActivityFeed({
           3.5s 的 toast,失败后的画面(事件 0 条 + 动作照旧)与"这段时间没数据"肉眼难分,
           回头再看已无从分辨,也没有重试入口 —— 故统一走这条常驻 banner。
           文案与按钮都由 bannerError 决定(见其声明处),不含第二个判据。 */}
-      {(bannerError || eventsLoading) && (
+      {(bannerError || eventsLoading || loadingEventsWithActions) && (
         <div className="mx-5 mb-2 px-3 py-2 rounded-lg bg-bg-primary border border-border text-caption text-text-secondary flex items-center justify-between gap-2">
           <span>
             {bannerError
