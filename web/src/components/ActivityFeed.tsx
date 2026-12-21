@@ -643,6 +643,9 @@ export function ActivityFeed({
    *  它走。两处置顶顺序一旦相反(文字跟 App 层、按钮重发组件内的),双失败时点「重试」会像
    *  没反应 —— 第一次点只清掉 fetchError,文案纹丝不动,得再点一次。 */
   const bannerError = fetchError ?? eventsError?.message ?? null;
+  // When action rows are already visible, the centered loading hint is hidden.
+  const loadingEventsWithActions =
+    ownEventRequests && showEvents && loading && events.length === 0 && rows.length > 0;
   /** 事件 banner 的重试入口,与 bannerError 同源:fetchError → 重发带筛选的那次请求
    *  (App.tsx 的 `listActivity(homeId)` 不带筛选,修不了筛选视图的失败);否则用 App 层
    *  传下来的。**按钮的门槛是 `bannerError &&`** —— 加载态 bannerError 为空,于是不会出现
@@ -899,7 +902,7 @@ export function ActivityFeed({
           3.5s 的 toast,失败后的画面(事件 0 条 + 动作照旧)与"这段时间没数据"肉眼难分,
           回头再看已无从分辨,也没有重试入口 —— 故统一走这条常驻 banner。
           文案与按钮都由 bannerError 决定(见其声明处),不含第二个判据。 */}
-      {(bannerError || eventsLoading) && (
+      {(bannerError || eventsLoading || loadingEventsWithActions) && (
         <div className="mx-5 mb-2 px-3 py-2 rounded-lg bg-bg-primary border border-border text-caption text-text-secondary flex items-center justify-between gap-2">
           <span>
             {bannerError

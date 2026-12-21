@@ -80,7 +80,7 @@ export function useAsync<T>(
   useEffect(() => {
     let cancelled = false;
     if (!enabled) {
-      setLoading(false);
+      // Hide loading while disabled, but preserve it for the first active render.
       const waiting = pendingResolvers.current;
       pendingResolvers.current = [];
       waiting.forEach((resolve) => resolve());
@@ -138,5 +138,5 @@ export function useAsync<T>(
     [],
   );
 
-  return { data, loading, error, reload };
+  return { data, loading: enabled && loading, error, reload };
 }

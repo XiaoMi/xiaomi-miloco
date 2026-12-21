@@ -17,6 +17,9 @@ describe("deferred page requests", () => {
     h.effects[0]();
     expect(fetch).not.toHaveBeenCalled();
     expect(state.data).toBeUndefined();
+    expect(state.loading).toBe(false);
+    // Keep the initial pending state for the first render after activation.
+    expect(h.setters[2]).not.toHaveBeenCalledWith(false);
     expect(h.setters[0]).not.toHaveBeenCalled();
   });
   it("disabled reload settles without starting a request", async () => {
