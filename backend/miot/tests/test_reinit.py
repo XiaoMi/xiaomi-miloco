@@ -352,3 +352,7 @@ async def test_client_init_deinit_init_cycle():
         assert client._init_done is True
         await client.deinit_async()
         assert client._init_done is False
+
+        # Both starts must follow live interfaces without taking a second snapshot.
+        assert [call.kwargs["net_ifs"] for call in LanCls.call_args_list] == [None, None]
+        NetCls.return_value.get_info_async.assert_not_called()

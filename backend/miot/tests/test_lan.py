@@ -5,15 +5,20 @@
 MIoT Lan Test.
 """
 
+import asyncio
 import errno
 import logging
 import socket
 import struct
-from unittest.mock import MagicMock, patch
+import threading
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from miot.lan import MIoTLan, _MIoTLanDevice
 from miot.network import MIoTNetwork
+from miot.types import InterfaceStatus
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -24,33 +29,186 @@ _LOGGER = logging.getLogger(__name__)
 pytestmark = pytest.mark.unit
 
 
+async def _wait_for_socket_updates(lan):
+    """Wait for all previously queued work on the LAN thread without sleeping."""
+    if lan._init_done:
+        done = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        lan.internal_loop.call_soon_threadsafe(loop.call_soon_threadsafe, done.set)
+        await asyncio.wait_for(done.wait(), timeout=2)
+
+
+@asynccontextmanager
+async def _watch_lan(*initial, net_ifs=None):
+    """Exercise the real LAN thread and registered network callback without UDP I/O."""
+    network = MIoTNetwork()
+    network.network_info.update({name: SimpleNamespace(name=name) for name in initial})
+    lan = MIoTLan(net_ifs=net_ifs, network=network)
+
+    def create(if_name):
+        lan._broadcast_socks[if_name] = MagicMock()
+
+    def destroy(if_name):
+        lan._broadcast_socks.pop(if_name).close()
+
+    async def change(status, name, *available):
+        network.network_info.clear()
+        network.network_info.update({n: SimpleNamespace(name=n) for n in available})
+        callback = network._callbacks_info_changed["miot_lan"]
+        await callback(status, SimpleNamespace(name=name))
+        await _wait_for_socket_updates(lan)
+
+    with (
+        patch.object(lan, "_MIoTLan__create_socket", create),
+        patch.object(lan, "_MIoTLan__destroy_socket", destroy),
+        patch.object(lan, "_MIoTLan__create_unicast_socket"),
+        patch.object(lan, "_MIoTLan__scan_devices"),
+        patch.object(lan, "OT_PROBE_INTERVAL_MIN", 0),
+    ):
+        try:
+            await lan.init_async()
+            await _wait_for_socket_updates(lan)
+            yield lan, change
+        finally:
+            await lan.deinit_async()
+
+
 @pytest.mark.asyncio
-async def test_init_socket_skips_unavailable_iface():
-    """回归：_net_ifs 中不可用的网卡排在有效网卡之前时，有效网卡仍必须建 socket。
+@pytest.mark.parametrize("initial", [(), ("tun0",), ("tun0", "eth0")])
+async def test_discovery_does_not_depend_on_startup_order(initial):
+    async with _watch_lan(*initial) as (lan, change):
+        assert set(lan._broadcast_socks) == set(initial)
+        if not initial:
+            assert not lan._init_done
+            await change(InterfaceStatus.ADD, "tun0", "tun0")
+        vpn = lan._broadcast_socks["tun0"]
+        if "eth0" not in initial:
+            await change(InterfaceStatus.ADD, "eth0", "tun0", "eth0")
+        assert set(lan._broadcast_socks) == {"tun0", "eth0"}
+        assert lan._broadcast_socks["tun0"] is vpn
+        ethernet = lan._broadcast_socks["eth0"]
 
-    旧代码在 __init_socket 里用 return 而非 continue，遇到第一个不可用网卡就跳出
-    整个循环，导致排在其后的有效网卡一律建不了 socket（且无任何错误日志）。
-    """
-    miot_net = MIoTNetwork()
-    miot_lan = MIoTLan(net_ifs=["ghost", "eth0"], network=miot_net)
-    # 用 list 固定迭代顺序，把不可用网卡 ghost 稳定排在有效网卡 eth0 之前，
-    # 复现旧 return 的触发场景（set 迭代无序，无法稳定复现该 bug）。
-    miot_lan._net_ifs = ["ghost", "eth0"]
-    miot_lan._available_net_ifs = {"eth0"}
+        await change(InterfaceStatus.REMOVE, "tun0", "eth0")
+        vpn.close.assert_called_once()
+        assert lan._broadcast_socks == {"eth0": ethernet}
+        assert lan._init_done
 
-    with patch.object(miot_lan, "_MIoTLan__create_socket") as mock_create:
-        miot_lan._MIoTLan__init_socket()
 
-    created = [call.kwargs.get("if_name") for call in mock_create.call_args_list]
-    assert "eth0" in created
-    assert "ghost" not in created
+@pytest.mark.asyncio
+async def test_interface_switch_in_one_refresh_keeps_detector_running():
+    async with _watch_lan("eth0") as (lan, change):
+        thread = lan._thread
+        ethernet = lan._broadcast_socks["eth0"]
+        # MIoTNetwork queues REMOVE then ADD with the same final snapshot.
+        await change(InterfaceStatus.REMOVE, "eth0", "wlan0")
+        assert set(lan._broadcast_socks) == {"wlan0"}
+        wifi = lan._broadcast_socks["wlan0"]
+        await change(InterfaceStatus.ADD, "wlan0", "wlan0")
+        assert lan._thread is thread
+        assert lan._broadcast_socks == {"wlan0": wifi}
+        ethernet.close.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_reconnect_while_previous_thread_is_stopping():
+    async with _watch_lan("eth0") as (lan, change):
+        previous = lan._thread
+        # The ADD callback runs while REMOVE is awaiting the old thread's join.
+        await asyncio.wait_for(
+            asyncio.gather(
+                change(InterfaceStatus.REMOVE, "eth0"),
+                change(InterfaceStatus.ADD, "wlan0", "wlan0"),
+            ),
+            timeout=3,
+        )
+        assert not previous.is_alive()
+        assert lan._thread.is_alive()
+        assert set(lan._broadcast_socks) == {"wlan0"}
+
+
+@pytest.mark.asyncio
+async def test_manual_ping_uses_the_same_thread_as_socket_updates():
+    async with _watch_lan("eth0") as (lan, _):
+        senders = []
+        sock = lan._broadcast_socks["eth0"]
+        sock.sendto.side_effect = lambda *args: senders.append(threading.current_thread())
+        await lan.ping_async(target_ip="192.168.1.42")
+        assert senders == [lan._thread]
+
+
+@pytest.mark.asyncio
+async def test_explicit_interfaces_skip_unavailable_and_ignore_unselected():
+    async with _watch_lan("eth0", "wlan0", net_ifs=["ghost", "eth0"]) as (lan, change):
+        assert set(lan._broadcast_socks) == {"eth0"}
+        await change(InterfaceStatus.REMOVE, "eth0", "wlan0")
+        assert not lan._init_done
+        await change(InterfaceStatus.ADD, "tun0", "tun0", "wlan0")
+        assert not lan._init_done
+        await change(InterfaceStatus.ADD, "eth0", "eth0", "tun0", "wlan0")
+        assert set(lan._broadcast_socks) == {"eth0"}
+
+
+@pytest.mark.asyncio
+async def test_explicit_empty_selection_does_not_enable_discovery():
+    async with _watch_lan("eth0", net_ifs=[]) as (lan, change):
+        await change(InterfaceStatus.ADD, "wlan0", "eth0", "wlan0")
+        assert not lan._init_done
+
+
+@pytest.mark.asyncio
+async def test_status_subscription_survives_delayed_start_and_network_loss():
+    async with _watch_lan() as (lan, change):
+        notified = asyncio.Event()
+        handler = AsyncMock(side_effect=lambda *args: notified.set())
+        info = MagicMock()
+        context = object()
+        assert await lan.register_status_changed_async("miot_client", handler, context)
+        for name in ("eth0", "wlan0"):
+            assert not lan._init_done
+            await change(InterfaceStatus.ADD, name, name)
+            assert set(lan._broadcast_socks) == {name}
+            lan.internal_loop.call_soon_threadsafe(
+                lan.broadcast_device_info_changed, "device1", info
+            )
+            await asyncio.wait_for(notified.wait(), timeout=2)
+            handler.assert_awaited_with("device1", info, context)
+            await change(InterfaceStatus.REMOVE, name)
+            assert not lan._init_done
+            assert not lan._broadcast_socks
+            notified.clear()
+        assert handler.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_queued_network_event_cannot_restart_after_explicit_shutdown():
+    async with _watch_lan() as (lan, _):
+        network = lan._network
+        queued = network._callbacks_info_changed["miot_lan"]
+        await lan.deinit_async()
+        assert "miot_lan" not in network._callbacks_info_changed
+        network.network_info["eth0"] = SimpleNamespace(name="eth0")
+        await queued(InterfaceStatus.ADD, network.network_info["eth0"])
+        assert not lan._init_done
+
+
+@pytest.mark.asyncio
+async def test_status_subscription_can_be_removed_before_initialization():
+    miot_lan = _make_mock_lan()
+    handler = AsyncMock()
+    assert await miot_lan.register_status_changed_async("miot_client", handler)
+    assert await miot_lan.unregister_status_changed_async("miot_client")
+
+    miot_lan.broadcast_device_info_changed("device1", MagicMock())
+
+    handler.assert_not_called()
+    assert not miot_lan._callbacks_device_status_changed
 
 
 # ---------------------------------------------------------------------------
 # Unicast probe tests
 # ---------------------------------------------------------------------------
 
-def _make_mock_lan(net_ifs=None):
+def _make_mock_lan():
     """Create a MIoTLan with a mocked MIoTNetwork, suitable for unit tests.
 
     Passes an explicit mock event loop so the constructor doesn't need
@@ -58,8 +216,7 @@ def _make_mock_lan(net_ifs=None):
     """
     net = MagicMock()
     loop = MagicMock()
-    miot_lan = MIoTLan(net_ifs=net_ifs or ["eth0"], network=net, loop=loop)
-    return miot_lan
+    return MIoTLan(net_ifs=None, network=net, loop=loop)
 
 
 @pytest.mark.unit
@@ -380,6 +537,31 @@ def test_is_cross_subnet_none_when_ip_unknown_or_invalid():
     assert miot_lan.is_cross_subnet(None) is None
     assert miot_lan.is_cross_subnet("") is None
     assert miot_lan.is_cross_subnet("not-an-ip") is None
+
+
+@pytest.mark.unit
+def test_failed_vpn_broadcast_does_not_skip_other_interfaces_or_unicast():
+    lan = _make_mock_lan()
+    lan._internal_loop = MagicMock()
+    vpn, ethernet, unicast = MagicMock(), MagicMock(), MagicMock()
+    vpn.sendto.side_effect = OSError(errno.EHOSTUNREACH, "No route to host")
+    lan._network.network_info = {
+        "tun0": SimpleNamespace(ip="10.0.0.1", netmask="255.255.255.0"),
+        "eth0": SimpleNamespace(ip="192.168.1.2", netmask="255.255.255.0"),
+    }
+    lan._broadcast_socks = {"tun0": vpn, "eth0": ethernet}
+    lan._unicast_sock = unicast
+    lan._unicast_targets = {"device1": "192.168.1.42"}
+
+    lan._MIoTLan__scan_devices()
+
+    vpn.sendto.assert_called_once()
+    ethernet.sendto.assert_called_once_with(
+        lan._probe_msg, socket.MSG_DONTWAIT, ("192.168.1.255", lan.OT_PORT)
+    )
+    unicast.sendto.assert_called_once_with(
+        lan._probe_msg, socket.MSG_DONTWAIT, ("192.168.1.42", lan.OT_PORT)
+    )
 
 
 @pytest.mark.unit

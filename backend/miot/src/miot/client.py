@@ -915,7 +915,7 @@ class MIoTClient:
                 self._network_client = MIoTNetwork(loop=self._main_loop)
                 await self._network_client.init_async()
                 self._lan_client = MIoTLan(
-                    net_ifs=list((await self._network_client.get_info_async()).keys()),
+                    net_ifs=None,
                     network=self._network_client,
                     loop=self._main_loop,
                 )

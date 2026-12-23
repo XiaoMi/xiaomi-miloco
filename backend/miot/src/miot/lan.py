@@ -25,12 +25,6 @@ _LOGGER = logging.getLogger(__name__)
 
 
 @dataclass
-class _MIoTLanNetworkUpdateData:
-    status: InterfaceStatus
-    if_name: str
-
-
-@dataclass
 class _MIoTLanUnregDeviceData:
     key: str
 
@@ -205,7 +199,7 @@ class MIoTLan:
 
     _main_loop: asyncio.AbstractEventLoop
 
-    _net_ifs: Set[str]
+    _net_ifs: Optional[Set[str]]
     _network: MIoTNetwork
     _lan_devices: Dict[str, _MIoTLanDevice]
     _virtual_did: str
@@ -215,7 +209,6 @@ class MIoTLan:
     _internal_loop: asyncio.AbstractEventLoop
     _thread: threading.Thread
 
-    _available_net_ifs: Set[str]
     _broadcast_socks: Dict[str, socket.socket]
     # 专用单播 socket：不绑网卡，sendto 到确定的目标 IP 由系统路由选出口，同一 socket
     # 收回包。单播不复用广播那些 IP_BOUND_IF 钉网卡的 socket——否则发送失败
@@ -243,19 +236,20 @@ class MIoTLan:
     _scan_throttled: bool
 
     _init_lock: asyncio.Lock
+    _watching_network: bool
     _init_done: bool
 
     def __init__(
         self,
-        net_ifs: List[str],
+        net_ifs: Optional[List[str]],
         network: MIoTNetwork,
         virtual_did: Optional[int] = None,
         loop: Optional[asyncio.AbstractEventLoop] = None,
     ) -> None:
-        """Init."""
+        """Follow all available interfaces with None, or restrict discovery to the given names."""
         self._main_loop = loop or asyncio.get_running_loop()
 
-        self._net_ifs = set(net_ifs)
+        self._net_ifs = None if net_ifs is None else set(net_ifs)
         self._network = network
         self._lan_devices = {}
         self._virtual_did = (
@@ -271,7 +265,6 @@ class MIoTLan:
         self._probe_msg = bytes(probe_bytes)
         self._read_buffer = bytearray(self.OT_MSG_LEN)
 
-        self._available_net_ifs = set()
         self._broadcast_socks = {}
         self._unicast_sock = None
         self._local_port = None
@@ -284,6 +277,7 @@ class MIoTLan:
         self._scan_throttled = False
 
         self._init_lock = asyncio.Lock()
+        self._watching_network = False
         self._init_done = False
 
     @property
@@ -292,68 +286,79 @@ class MIoTLan:
         return self._internal_loop
 
     async def init_async(self):
-        """Init."""
+        """Start watching the network even if no interface is ready yet."""
         async with self._init_lock:
-            await self._network.register_info_changed_async(
-                key="miot_lan", handler=self.__on_network_info_change_external_async
-            )
-
             if self._init_done:
-                _LOGGER.info("miot lan already init")
                 return
-            if len(self._net_ifs) == 0:
-                _LOGGER.info("no net_ifs")
+            if not self._watching_network:
+                await self._network.register_info_changed_async(
+                    key="miot_lan", handler=self.__on_network_info_change_external_async
+                )
+                self._watching_network = True
+            await self.__sync_network_locked()
+            if not self._init_done:
                 return
-            for if_name in list(self._network.network_info.keys()):
-                self._available_net_ifs.add(if_name)
-            if len(self._available_net_ifs) == 0:
-                _LOGGER.info("no available net_ifs")
-                return
-            if self._net_ifs.isdisjoint(self._available_net_ifs):
-                _LOGGER.info("no valid net_ifs")
-                return
-            self._internal_loop = asyncio.new_event_loop()
-            # All tasks meant for the internal loop should happen in this thread
-            self._thread = threading.Thread(target=self.__internal_loop_thread)
-            self._thread.name = "miot_lan"
-            self._thread.daemon = True
-            self._thread.start()
-            self._init_done = True
-            _LOGGER.info("miot lan init")
         # Sleep a while to wait for the first otu scan.
         await asyncio.sleep(self.OT_PROBE_INTERVAL_MIN / 2)
 
     async def deinit_async(self):
-        """Deinit."""
+        """Stop watching the network and shut down the detector."""
         async with self._init_lock:
-            if not self._init_done:
-                _LOGGER.info("miot lan not init")
-                return
-            try:
-                self._internal_loop.call_soon_threadsafe(self.__deinit)
-                await asyncio.to_thread(self._thread.join)
-                self._internal_loop.close()
-            finally:
-                # Always reset session state so a subsequent init_async can rebuild
-                # the instance even if the thread/loop teardown above raised.
-                self._lan_devices = {}
-                self._broadcast_socks = {}
-                self._unicast_sock = None
-                self._local_port = None
-                self._scan_timer = None
-                self._last_scan_interval = None
-                self._unicast_targets = {}
-                self._camera_dids = set()
-                self._connected_dids = set()
-                self._scan_throttled = False
-                # 注意：故意不清空 _callbacks_device_status_changed。
-                # __on_network_info_change_external_async 会在网卡变化时主动 deinit→init，
-                # 复位会让用户在 init_async 后注册的回调在第一次网络抖动时丢失。
-                # 完整反注册由 unregister_status_changed_async 显式驱动。
-                # self._callbacks_device_status_changed = {}
-                self._available_net_ifs = set()
-                self._init_done = False
-                _LOGGER.info("miot lan deinit")
+            if self._watching_network:
+                self._watching_network = False
+                await self._network.unregister_info_changed_async(key="miot_lan")
+            await self.__stop_locked()
+
+    async def __sync_network_locked(self) -> None:
+        # 同一轮刷新可能先 REMOVE 再 ADD。拿锁后读取完整快照，避免在切换网卡时
+        # 误停探测线程，或在上一轮线程退出期间错过网络恢复。
+        interfaces = set(self._network.network_info)
+        if self._net_ifs is not None:
+            interfaces.intersection_update(self._net_ifs)
+        if not interfaces:
+            await self.__stop_locked()
+            return
+        if self._init_done:
+            self._internal_loop.call_soon_threadsafe(
+                self.__sync_broadcast_sockets, interfaces
+            )
+            return
+
+        self._internal_loop = asyncio.new_event_loop()
+        self._thread = threading.Thread(
+            target=self.__internal_loop_thread,
+            args=(interfaces,),
+            name="miot_lan",
+            daemon=True,
+        )
+        self._thread.start()
+        self._init_done = True
+        _LOGGER.info("miot lan init")
+
+    async def __stop_locked(self) -> None:
+        """Stop the current session, retaining subscriptions across network loss."""
+        if not self._init_done:
+            return
+        # Stop accepting probes while the main loop awaits the worker's exit.
+        self._init_done = False
+        try:
+            self._internal_loop.call_soon_threadsafe(self.__deinit)
+            await asyncio.to_thread(self._thread.join)
+            self._internal_loop.close()
+        finally:
+            # Reset session state even if teardown fails. Only explicit unregistration
+            # should remove entries from _callbacks_device_status_changed.
+            self._lan_devices = {}
+            self._broadcast_socks = {}
+            self._unicast_sock = None
+            self._local_port = None
+            self._scan_timer = None
+            self._last_scan_interval = None
+            self._unicast_targets = {}
+            self._camera_dids = set()
+            self._connected_dids = set()
+            self._scan_throttled = False
+            _LOGGER.info("miot lan deinit")
 
     async def get_devices_async(self) -> Dict[str, MIoTLanDeviceInfo]:
         """Get devices."""
@@ -378,31 +383,36 @@ class MIoTLan:
         handler: Callable[[str, MIoTLanDeviceInfo, Any], Coroutine],
         handler_ctx: Any = None,
     ) -> bool:
-        """Register status changed."""
-        if not self._init_done:
-            return False
-        try:
-            self._internal_loop.call_soon_threadsafe(
-                self.__register_status_changed,
-                _MIoTLanRegDeviceData(
-                    key=key, handler=handler, handler_ctx=handler_ctx
-                ),
+        """Register status changes, retaining subscriptions while initialization waits."""
+        async with self._init_lock:
+            data = _MIoTLanRegDeviceData(
+                key=key, handler=handler, handler_ctx=handler_ctx
             )
-            return True
-        except RuntimeError:
-            return False
+            if not self._init_done:
+                self.__register_status_changed(data)
+                return True
+            try:
+                self._internal_loop.call_soon_threadsafe(
+                    self.__register_status_changed, data
+                )
+                return True
+            except RuntimeError:
+                return False
 
     async def unregister_status_changed_async(self, key: str) -> bool:
         """Unregister status changed."""
-        if not self._init_done:
-            return False
-        try:
-            self._internal_loop.call_soon_threadsafe(
-                self.__unregister_status_changed, _MIoTLanUnregDeviceData(key=key)
-            )
-            return True
-        except RuntimeError:
-            return False
+        async with self._init_lock:
+            data = _MIoTLanUnregDeviceData(key=key)
+            if not self._init_done:
+                self.__unregister_status_changed(data)
+                return True
+            try:
+                self._internal_loop.call_soon_threadsafe(
+                    self.__unregister_status_changed, data
+                )
+                return True
+            except RuntimeError:
+                return False
 
     async def ping_async(
         self, if_name: Optional[str] = None, target_ip: Optional[str] = None
@@ -411,9 +421,14 @@ class MIoTLan:
         if not self._init_done:
             return
         _LOGGER.debug("ping external async")
+
+        async def ping_on_lan_loop() -> None:
+            # Nonblocking sends must iterate the socket map on its owning thread.
+            self.ping_internal(if_name, target_ip)
+
         try:
             fut = asyncio.run_coroutine_threadsafe(
-                coro=asyncio.to_thread(self.ping_internal, if_name, target_ip),
+                coro=ping_on_lan_loop(),
                 loop=self._internal_loop,
             )
             await asyncio.wait_for(asyncio.wrap_future(fut), timeout=5.0)
@@ -617,7 +632,7 @@ class MIoTLan:
 
         已连上的 did 仍然跳过：可达性已由拉流本身证实，探它没有意义。
 
-        单播 socket 只在线程启动时建一次（``__init_socket``），网卡增删回调不会重建
+        单播 socket 只在线程启动时建一次，网卡增删回调不会重建
         它——启动瞬间的一次性失败（fd 耗尽 / 网络栈还没就绪）此前会让跨网段发现在整个
         进程生命周期里永久失效，且是纯静默：探测目标表照常被下发，只是没人用。这里在
         有目标要探且 socket 缺失时按需补建一次；仍失败就本轮跳过，下一轮扫描再试。
@@ -694,22 +709,23 @@ class MIoTLan:
         self.__deinit_socket()
         self._internal_loop.stop()
 
-    def __internal_loop_thread(self) -> None:
+    def __internal_loop_thread(self, interfaces: Set[str]) -> None:
         _LOGGER.info("miot lan thread start")
-        self.__init_socket()
+        self.__sync_broadcast_sockets(interfaces)
+        self.__create_unicast_socket()
         self._scan_timer = self._internal_loop.call_later(
             int(3 * random.random()), self.__scan_devices
         )
         self._internal_loop.run_forever()
         _LOGGER.info("miot lan thread exit")
 
-    def __init_socket(self) -> None:
-        self.__deinit_socket()
-        for if_name in self._net_ifs:
-            if if_name not in self._available_net_ifs:
-                continue
+    def __sync_broadcast_sockets(self, interfaces: Set[str]) -> None:
+        """Apply the main loop's snapshot on the LAN thread only."""
+        current = set(self._broadcast_socks)
+        for if_name in current - interfaces:
+            self.__destroy_socket(if_name=if_name)
+        for if_name in interfaces - current:
             self.__create_socket(if_name=if_name)
-        self.__create_unicast_socket()
 
     def __create_unicast_socket(self) -> None:
         # 专用单播 socket：不绑网卡，交给系统路由。不显式 bind——sendto() 时内核
@@ -730,15 +746,6 @@ class MIoTLan:
             if sock is not None:
                 sock.close()
             _LOGGER.error("create unicast socket error, %s", err)
-
-    def __on_network_info_change(self, data: _MIoTLanNetworkUpdateData) -> None:
-        if data.status == InterfaceStatus.ADD:
-            self._available_net_ifs.add(data.if_name)
-            if data.if_name in self._net_ifs:
-                self.__create_socket(if_name=data.if_name)
-        elif data.status == InterfaceStatus.REMOVE:
-            self._available_net_ifs.remove(data.if_name)
-            self.__destroy_socket(if_name=data.if_name)
 
     def __create_socket(self, if_name: str) -> None:
         if if_name in self._broadcast_socks:
@@ -865,7 +872,11 @@ class MIoTLan:
             for if_n, sock in self._broadcast_socks.items():
                 target = self.__resolve_target(if_n, address)
                 _LOGGER.debug("send broadcast, %s, %s", if_n, target)
-                sock.sendto(data, socket.MSG_DONTWAIT, (target, port))
+                try:
+                    sock.sendto(data, socket.MSG_DONTWAIT, (target, port))
+                except OSError as err:
+                    # A VPN may reject broadcasts. Don't abort the rest of the scan.
+                    _LOGGER.debug("broadcast probe failed on %s: %s", if_n, err)
         else:
             # Send via specified interface only
             sock = self._broadcast_socks.get(if_name, None)
@@ -928,30 +939,10 @@ class MIoTLan:
     ) -> None:
         """Network info change."""
         _LOGGER.info("on network info change, status: %s, info: %s", status, info)
-        available_net_ifs = set()
-        for if_name in list(self._network.network_info.keys()):
-            available_net_ifs.add(if_name)
-        if len(available_net_ifs) == 0:
-            await self.deinit_async()
-            self._available_net_ifs = available_net_ifs
-            return
-        if self._net_ifs.isdisjoint(available_net_ifs):
-            _LOGGER.info("no valid net_ifs")
-            await self.deinit_async()
-            self._available_net_ifs = available_net_ifs
-            return
-        if not self._init_done:
-            self._available_net_ifs = available_net_ifs
-            await self.init_async()
-            return
-        try:
-            self._internal_loop.call_soon_threadsafe(
-                self.__on_network_info_change,
-                _MIoTLanNetworkUpdateData(status=status, if_name=info.name),
-            )
-        except RuntimeError:
-            _LOGGER.warning("internal_loop closed during network info change")
-            return
+        async with self._init_lock:
+            # A callback queued before explicit deinit must not restart the detector.
+            if self._watching_network:
+                await self.__sync_network_locked()
 
     def __register_status_changed(self, data: _MIoTLanRegDeviceData) -> None:
         self._callbacks_device_status_changed[data.key] = data
