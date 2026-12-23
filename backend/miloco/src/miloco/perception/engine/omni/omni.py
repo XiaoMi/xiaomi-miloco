@@ -31,6 +31,7 @@ from miloco.perception.engine.omni.error_classifier import (
 from miloco.perception.engine.omni.omni_client import (
     OmniError,
     _collect_stream_response,
+    _trace_inference_params,
     call_omni,
     call_omni_stream,
     extract_usage,
@@ -421,11 +422,7 @@ async def _call_omni_messages(
             error=error,
             model=config.model,
             telemetry=telemetry_data,
-            inference_params={
-                "temperature": config.temperature,
-                "top_p": config.top_p,
-                "max_tokens": config.max_completion_tokens,
-            },
+            inference_params=_trace_inference_params(body, config),
         )
         publish_omni_telemetry(model=config.model, telemetry=telemetry_data)
 
