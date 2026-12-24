@@ -10,7 +10,7 @@ unix 换算后二者同为 epoch_delta → snapshot.duration_ms == 0 →
 否则抽帧会重复同一帧、容器把不到 1s 的内容标成 4s。
 
 这里用合成帧覆盖:边界计算、稳态窗口 = collect 时长、缓存不足时窗口 = 实际跨度、
-下游抽帧不重复且编码后容器时长与实际跨度吻合。
+下游抽帧不重复且编码后容器时长与实际跨度吻合;某轨停滞时窗口外的旧片段被裁掉。
 """
 
 from __future__ import annotations
@@ -138,24 +138,36 @@ def _container_duration_s(frames: list[np.ndarray], fps: int) -> float:
         return container.duration / 1_000_000
 
 
-class TestPeekWindowBounds:
+class TestClipPeekWindow:
     @staticmethod
-    def _frag(wall):
-        return StreamFragment(data=None, stream_ts=wall, wall_ms=wall)
-
-    def test_full_history_uses_collect_duration_from_newest_fragment(self):
+    def _clip(video: list[int], audio: list[int]):
         tracks = {
-            "decoded_video": [self._frag(5_000), self._frag(13_000)],
-            "decoded_audio": [self._frag(10_500), self._frag(13_400)],
+            "decoded_video": [StreamFragment(data=None, stream_ts=w, wall_ms=w) for w in video],
+            "decoded_audio": [StreamFragment(data=None, stream_ts=w, wall_ms=w) for w in audio],
         }
-        assert CameraDeviceAdapter._peek_window_bounds(tracks, 4_000) == (9_400, 13_400)
+        clipped, start, end = CameraDeviceAdapter._clip_peek_window(tracks, COLLECT_MS)
+        return (
+            [f.wall_ms for f in clipped["decoded_video"]],
+            [f.wall_ms for f in clipped["decoded_audio"]],
+            (start, end),
+        )
+
+    def test_lagging_track_is_clipped_to_shared_window(self):
+        video, audio, bounds = self._clip([8_000, 8_999, 9_000, 12_000], [9_000, 13_000])
+        assert video == [9_000, 12_000]
+        assert audio == [9_000, 13_000]
+        assert bounds == (9_000, 13_000)
 
     def test_short_history_starts_at_oldest_fragment(self):
-        tracks = {"decoded_video": [self._frag(10_000), self._frag(10_600)]}
-        assert CameraDeviceAdapter._peek_window_bounds(tracks, 4_000) == (10_000, 10_600)
+        assert self._clip([10_000, 10_600], [])[2] == (10_000, 10_600)
+
+    def test_same_millisecond_fragments_get_nonzero_window(self):
+        video, _, bounds = self._clip([5_000] * 3, [])
+        assert len(video) == 3
+        assert bounds == (4_999, 5_000)
 
     def test_empty_tracks_do_not_raise(self):
-        assert CameraDeviceAdapter._peek_window_bounds({"decoded_video": []}, 4_000) == (0, 0)
+        assert self._clip([], []) == ([], [], (0, 0))
 
 
 def _ids(frames: list[np.ndarray]) -> list[int]:
@@ -223,6 +235,7 @@ class TestDownstreamFrameCountMatchesWindow:
             pytest.param(_walls(75, 5_000, 3_080 / 75), id="burst-3s-75f"),
             pytest.param(_walls(3, 5_000, 333), id="just-connected-3f"),
             pytest.param(_walls(25, 5_000, 2), id="connect-burst-50ms"),
+            pytest.param(_walls(25, 5_000, 0), id="same-ms-burst"),
             pytest.param([5_000], id="single-frame"),
         ],
     )
@@ -237,8 +250,50 @@ class TestDownstreamFrameCountMatchesWindow:
         assert abs(container_s - max(span_s, 1 / OMNI_FPS)) <= 1 / OMNI_FPS
 
 
+class TestLaggingVideoTrack:
+    """视频停滞、音频仍在出帧:peek 按轨切片会带回窗口外的旧画面,不得当成当前画面交给下游。"""
+
+    @staticmethod
+    def _feed(adapter, *, video_until: int, audio_until: int) -> None:
+        # 按到达顺序交错写入,与真实回调一致
+        events = [(w, _put_audio) for w in range(5_000, audio_until + 1, 100)]
+        events += [(w, _put_frames) for w in range(5_000, video_until + 1, 100)]
+        for wall, put in sorted(events, key=lambda ev: ev[0]):
+            put(adapter, [wall])
+
+    @staticmethod
+    def _raw_video_walls(adapter) -> list[int]:
+        raw = adapter._devices["cam1"].sync_buffer.peek_latest(duration_ms=COLLECT_MS)
+        return [f.wall_ms for f in raw.get("decoded_video", [])]
+
+    def test_fragments_before_window_are_dropped(self, adapter):
+        self._feed(adapter, video_until=12_000, audio_until=13_900)
+
+        dd = adapter.collect("cam1", drain=False)
+
+        assert dd is not None and dd.video and dd.audio
+        # 前提:未裁剪的 peek 确实带有窗口外的旧帧
+        assert min(self._raw_video_walls(adapter)) < dd.window_start_ms
+        assert (dd.window_start_ms, dd.window_end_ms) == (9_900, 13_900)
+        assert all(
+            dd.window_start_ms <= f.wall_ms <= dd.window_end_ms for f in [*dd.video, *dd.audio]
+        )
+
+    def test_video_stalled_longer_than_window_yields_audio_only(self, adapter):
+        self._feed(adapter, video_until=9_000, audio_until=13_900)
+
+        dd = adapter.collect("cam1", drain=False)
+
+        assert self._raw_video_walls(adapter)  # 前提:缓冲里仍有旧画面
+        assert dd is not None
+        assert dd.video == []
+        assert dd.audio
+        snap = dd.to_snapshot()
+        assert snap is not None and snap.audio is not None
+
+
 class TestMixedTrackEnvelope:
-    """音视频两轨都参与边界:窗口 = 跨轨道包络。钉住该语义,防止无声漂移。
+    """音视频两轨都参与边界:窗口 = 裁剪后两轨片段的包络。钉住该语义,防止无声漂移。
 
     连接爬坡期音频可能先于视频(视频要等首个关键帧)出帧,此时窗口会被音频前缀拉长、
     超过视频实际跨度——属于修复前(时长恒为 0)就存在的残留;以视频轨锚定边界会丢掉
