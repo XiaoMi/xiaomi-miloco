@@ -600,7 +600,50 @@ class CameraDeviceAdapter(BaseDeviceAdapter):
             tracks = state.sync_buffer.peek_latest(duration_ms=collect_ms)
             if tracks is None or not any(tracks.values()):
                 return None
-            return self._build_device_data(state, tracks)
+            # peek 没有 drain 窗口可借边界,必须自己补:缺省的 0/0 会让 DeviceData 的
+            # 起止时刻相等(unix 换算后同为 epoch_delta),下游 snapshot 时长为 0,
+            # get_frames_at_fps 随之不做抽帧、整段原始帧原样放行,而视频编码仍按配置帧率
+            # 标注 → 容器时长 = 帧数 / 配置 fps,与实际采样跨度脱钩。
+            tracks, window_start_ms, window_end_ms = self._clip_peek_window(tracks, collect_ms)
+            return self._build_device_data(
+                state,
+                tracks,
+                window_start_ms=window_start_ms,
+                window_end_ms=window_end_ms,
+            )
+
+    @staticmethod
+    def _clip_peek_window(
+        tracks: dict[str, list[StreamFragment]], duration_ms: int
+    ) -> tuple[dict[str, list[StreamFragment]], int, int]:
+        """Clip a peek to one shared window; return ``(tracks, start, end)`` (monotonic ms).
+
+        ``peek_latest`` slices each track back from its *own* newest fragment, so a
+        lagging track (e.g. video stalled while audio keeps flowing) brings fragments
+        older than ``duration_ms`` before the overall newest one. Downstream spreads
+        frames evenly over the declared window, which would pass that stale content off
+        as current. Drop it here, leaving a track empty if it stalled for longer than
+        the window.
+
+        The bounds are then the actual span of what is left, not a nominal
+        ``duration_ms``: right after connect, or after a burst, the buffer may hold far
+        less, and a full-length window would make resampling repeat frames and the
+        encoded clip claim seconds of content that were never captured.
+        """
+        walls = [f.wall_ms for frags in tracks.values() for f in frags]
+        if not walls:
+            return tracks, 0, 0
+        end = max(walls)
+        cutoff = end - duration_ms
+        clipped = {
+            track: [f for f in frags if f.wall_ms >= cutoff] for track, frags in tracks.items()
+        }
+        start = min(f.wall_ms for frags in clipped.values() for f in frags)
+        if start == end and len(walls) > 1:
+            # 多帧落在同一毫秒:时长 0 会被 get_frames_at_fps 当成"时长未知"而放行全部原始帧,
+            # 给 1ms 让重采样正常收敛。
+            start = end - 1
+        return clipped, start, end
 
     def peek_latest_frame(self, did: str, *, window_ms: int = 2000) -> "NDArray[np.uint8] | None":
         """非破坏性取该相机最近一帧解码图(numpy BGR);无缓存返 None。
