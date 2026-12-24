@@ -194,14 +194,16 @@ class TestPeekDeviceData:
         assert snap.duration_ms == dd.window_end_ms - dd.window_start_ms
 
     def test_short_buffer_window_is_actual_span(self, adapter):
-        # 3.08s 内到达 75 帧(约 24fps 突发,不足 4s 缓存)
-        walls = _walls(75, 5_000, 3_080 / 75)
+        # 约 3s 内到达 75 帧(不足 4s 缓存)。全部落在同一个窗口桶 [4000, 8000) 内:
+        # 跨桶会让首桶被当作不完整窗口整桶丢弃,只剩 1 帧,测不到多帧跨度。
+        walls = _walls(75, 4_100, 41)
         _put_frames(adapter, walls)
 
         dd = adapter.collect("cam1", drain=False)
 
         assert dd is not None
         returned = [f.wall_ms for f in dd.video]
+        assert returned == walls
         assert dd.window_end_ms - dd.window_start_ms < COLLECT_MS
         assert (dd.window_start_ms, dd.window_end_ms) == (min(returned), max(returned))
 
@@ -232,7 +234,7 @@ class TestDownstreamFrameCountMatchesWindow:
         [
             pytest.param(_walls(240, 5_000, 41.6), id="steady-24fps"),
             pytest.param(_walls(30, 5_000, 333), id="steady-3fps"),
-            pytest.param(_walls(75, 5_000, 3_080 / 75), id="burst-3s-75f"),
+            pytest.param(_walls(75, 4_100, 41), id="burst-3s-75f"),
             pytest.param(_walls(3, 5_000, 333), id="just-connected-3f"),
             pytest.param(_walls(25, 5_000, 2), id="connect-burst-50ms"),
             pytest.param(_walls(25, 5_000, 0), id="same-ms-burst"),
