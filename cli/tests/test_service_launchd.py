@@ -19,12 +19,34 @@ def _cp(rc: int = 0, out: str = "", err: str = "") -> subprocess.CompletedProces
     )
 
 
+# autouse fixture 默认把 _same_miloco_home / kill 函数打成 no-op（防真杀进程）；
+# 要测真实实现的用例用这些引用。
+_REAL_SAME_MILOCO_HOME = service._same_miloco_home
+_REAL_TERMINATE = service._terminate
+_REAL_KILL_NOW = service._kill_now
+
+
 @pytest.fixture(autouse=True)
 def _redirect_plist(monkeypatch, tmp_path):
     """把 LaunchAgent plist 重定向到 tmp，避免污染真实 ~/Library/LaunchAgents。"""
     monkeypatch.setattr(
         service, "_launchagent_plist", lambda: tmp_path / "com.xiaomi.miloco.backend.plist"
     )
+
+
+@pytest.fixture(autouse=True)
+def _no_real_process_scan(monkeypatch):
+    """默认不让测试扫真实进程表 / 调真实 launchctl。
+
+    新增的残留回收会 SIGKILL 命中的 PID；开发机若正跑着 backend（或测试机就是部
+    署机），跑一遍 CLI 测试就会把真进程杀掉。这里把「能否证明属于本实例」默认
+    打成否，并把真正的 kill 与 launchctl 变成 no-op；需要断言行为的用例自行覆盖。
+    """
+    monkeypatch.setattr(service, "_same_miloco_home", lambda pid: False)
+    monkeypatch.setattr(service, "_terminate", lambda pid, *a, **k: None)
+    monkeypatch.setattr(service, "_kill_now", lambda pid: None)
+    # _launchd_backend_pid 走 _launchctl；默认失败即等价于 job 未运行。
+    monkeypatch.setattr(service, "_launchctl", lambda *a: _cp(1))
 
 
 def test_use_launchd_matches_platform(monkeypatch):
@@ -52,6 +74,11 @@ def test_generate_launchagent_plist_shape(monkeypatch, tmp_path):
     assert data["RunAtLoad"] is True
     # 对齐 supervisord autorestart=true:非 0 退出码或信号崩溃都重拉,clean exit 不拉
     assert data["KeepAlive"] == {"SuccessfulExit": False}
+    # launchd 只 SIGKILL job 主进程(启动器),不递归收 python 子进程。收尾窗口必须
+    # 长于 backend 自己的有界关停(uvicorn 10s + perception stop 10s),否则启动器
+    # 先死、python 被 reparent 成孤儿;又必须短于 CLI 等卸载的预算。
+    assert data["ExitTimeOut"] == service._LAUNCHD_EXIT_TIMEOUT_S
+    assert service._LAUNCHD_BOOTOUT_WAIT_S > data["ExitTimeOut"]
     assert data["WorkingDirectory"] == str(tmp_path)
     # launchd 不做轮转,故它只兜底 backend dup2 之前的输出,写独立的小文件;
     # miloco-backend.log 由 backend 自己接管并轮转,不能再交给 StandardOutPath
@@ -223,19 +250,29 @@ def test_extract_log_ts():
 
 
 def test_is_miloco_backend_proc(monkeypatch):
-    """端口清理只针对 miloco backend，不误杀用户进程。"""
+    """端口清理只针对本用户的 miloco backend，不误杀用户进程/别的用户的部署。"""
+    uid = os.getuid()
+
     def _ps(args, **k):
-        # args = ["ps", "-ww", "-p", pid, "-o", "command="]
+        # args = ["ps", "-ww", "-p", pid, "-o", "uid=,command="]
         pid = args[args.index("-p") + 1]
         if pid == "1111":
-            return subprocess.CompletedProcess(args, 0, stdout="/usr/bin/python -m miloco.main\n")
-        return subprocess.CompletedProcess(args, 0, stdout="/usr/sbin/nginx -g daemon off;\n")
+            return subprocess.CompletedProcess(
+                args, 0, stdout=f"{uid} /usr/bin/python -m miloco.main\n"
+            )
+        if pid == "3333":
+            # 同命令行但是别人的进程：不能杀
+            return subprocess.CompletedProcess(
+                args, 0, stdout=f"{uid + 1} /usr/bin/python -m miloco.main\n"
+            )
+        return subprocess.CompletedProcess(
+            args, 0, stdout=f"{uid} /usr/sbin/nginx -g daemon off;\n"
+        )
 
-    monkeypatch.setattr(
-        service.subprocess, "run", _ps
-    )
+    monkeypatch.setattr(service.subprocess, "run", _ps)
     assert service._is_miloco_backend_proc(1111) is True
     assert service._is_miloco_backend_proc(2222) is False
+    assert service._is_miloco_backend_proc(3333) is False
 
 
 def test_launchd_start_kills_only_miloco_port_pid(monkeypatch):
@@ -275,6 +312,42 @@ def test_launchd_kill_non_miloco_port_holder_reports(monkeypatch):
         service._launchd_kill(cfg, pretty=False)
     assert killed == []  # 未误杀
     assert "非 miloco" in captured.get("error", "")
+
+
+def test_launchd_kill_reaps_snapshot_and_orphans(monkeypatch):
+    """逃生舱也要收孤儿：bootout 前快照旧 job，卸载后按 PID 收；再按 uid+home
+    兜底收 ppid==1 的历史孤儿。否则孤儿不监听端口，用户看到 cleaned 但实际还在
+    跑感知、抢摄像头。"""
+    snapshots: list[set[int]] = []
+    monkeypatch.setattr(service, "_launchd_job_pids", lambda: {100, 101})
+    monkeypatch.setattr(service, "_launchctl", lambda *a: _cp(0))
+    monkeypatch.setattr(service, "_reap_legacy_supervisord", lambda: [])
+    monkeypatch.setattr(
+        service,
+        "_reap_snapshot",
+        lambda stale, grace=0: snapshots.append(stale) or [101, 100],
+    )
+    monkeypatch.setattr(
+        service,
+        "_miloco_backend_entries",
+        lambda: [
+            (100, 1, "/app/miloco /py/python -m miloco.main"),
+            (101, 100, "/py/python -m miloco.main"),
+            (300, 1, "/py/python -m miloco.main"),  # 历史孤儿
+            (400, 999, "/dev/python -m miloco.main"),  # 不在 ppid==1 链上
+        ],
+    )
+    monkeypatch.setattr(service, "_reap_pids", lambda pids, grace=0: list(pids))
+    monkeypatch.setattr(service, "_find_pid_by_port", lambda url: None)
+    monkeypatch.setattr(service, "_is_port_in_use", lambda url: False)
+    captured: dict = {}
+    monkeypatch.setattr(service, "print_result", lambda p, pretty: captured.update(p))
+
+    service._launchd_kill(_cfg(), pretty=False)
+
+    assert snapshots == [{100, 101}]
+    # 快照先收 101/100；兜底把历史孤儿 300 也收掉（100/101 不重复）。
+    assert captured["killed_backend"] == [101, 100, 300]
 
 
 def test_launchd_start_already_running(monkeypatch):
@@ -370,7 +443,9 @@ def test_is_miloco_backend_proc_uses_ww(monkeypatch):
 
     def _ps(args, **k):
         seen["args"] = list(args)
-        return subprocess.CompletedProcess(args, 0, stdout="python -m miloco.main\n")
+        return subprocess.CompletedProcess(
+            args, 0, stdout=f"{os.getuid()} python -m miloco.main\n"
+        )
 
     monkeypatch.setattr(service.subprocess, "run", _ps)
     assert service._is_miloco_backend_proc(1111) is True
@@ -408,7 +483,7 @@ def test_launchd_start_kills_miloco_port_holder_and_continues(monkeypatch):
     monkeypatch.setattr(service, "_launcher_ready_or_exit", lambda pretty: None)
     monkeypatch.setattr(service, "_server_cmd_or_exit", lambda pretty: ["python"])
     monkeypatch.setattr(service, "_generate_launchagent_plist", lambda cmd: None)
-    monkeypatch.setattr(service, "_launchd_reload", lambda: (True, ""))
+    monkeypatch.setattr(service, "_launchd_reload", lambda *a, **k: (True, ""))
     monkeypatch.setattr(service, "_wait_for_health", lambda *a, **k: None)
     monkeypatch.setattr(service, "_launchd_crashloop_check", lambda: None)
     monkeypatch.setattr(service, "_check_lnp_blocked", lambda pretty: None)
@@ -434,7 +509,7 @@ def test_launchd_restart_cleans_stale_port_holder(monkeypatch):
     monkeypatch.setattr(service, "_launcher_ready_or_exit", lambda pretty: None)
     monkeypatch.setattr(service, "_server_cmd_or_exit", lambda pretty: ["python"])
     monkeypatch.setattr(service, "_generate_launchagent_plist", lambda cmd: None)
-    monkeypatch.setattr(service, "_launchd_reload", lambda: (True, ""))
+    monkeypatch.setattr(service, "_launchd_reload", lambda *a, **k: (True, ""))
     monkeypatch.setattr(service, "_wait_for_health", lambda *a, **k: None)
     monkeypatch.setattr(service, "_launchd_crashloop_check", lambda: None)
     monkeypatch.setattr(service, "_check_lnp_blocked", lambda pretty: None)
@@ -457,7 +532,7 @@ def test_launchd_restart_does_not_kill_live_managed_backend(monkeypatch):
     monkeypatch.setattr(service, "_launcher_ready_or_exit", lambda pretty: None)
     monkeypatch.setattr(service, "_server_cmd_or_exit", lambda pretty: ["python"])
     monkeypatch.setattr(service, "_generate_launchagent_plist", lambda cmd: None)
-    monkeypatch.setattr(service, "_launchd_reload", lambda: (True, ""))
+    monkeypatch.setattr(service, "_launchd_reload", lambda *a, **k: (True, ""))
     monkeypatch.setattr(service, "_wait_for_health", lambda *a, **k: None)
     monkeypatch.setattr(service, "_launchd_crashloop_check", lambda: None)
     monkeypatch.setattr(service, "_check_lnp_blocked", lambda pretty: None)
@@ -465,6 +540,290 @@ def test_launchd_restart_does_not_kill_live_managed_backend(monkeypatch):
 
     service._launchd_restart({"server": {"url": "http://127.0.0.1:1810"}}, pretty=False)
     assert killed == []
+
+
+def test_launchd_job_pids_includes_launcher_and_direct_children(monkeypatch):
+    """快照只取「launcher + 它的直接子进程(python)」；别的 miloco 进程(历史孤儿)
+    不在快照里，由 ppid==1 判据单独覆盖。不按 home 过滤：launchd 的 job pid 本身
+    就是身份证明。"""
+    uid = os.getuid()
+    monkeypatch.setattr(service, "_launchd_backend_pid", lambda: 200)
+    monkeypatch.setattr(
+        service,
+        "_scan_ps_entries",
+        lambda: [
+            (200, 1, uid, "/app/miloco /py/python -m miloco.main"),
+            (201, 200, uid, "/py/python -m miloco.main"),
+            (300, 1, uid, "/py/python -m miloco.main"),
+        ],
+    )
+
+    assert service._launchd_job_pids() == {200, 201}
+
+
+def test_reap_stale_backends_kills_old_job_and_orphans_only(monkeypatch):
+    """只收两类：bootout 前快照的旧 job 进程，以及 ppid==1 的历史孤儿。
+
+    当前 job 的 launcher / python 和用户手工起的 dev 后端都不能碰 —— 后者既不在
+    快照里，ppid 也不是 1，误杀会把开发环境的活实例带走。
+    """
+    monkeypatch.setattr(service, "_launchd_backend_pid", lambda: 200)
+    monkeypatch.setattr(
+        service,
+        "_miloco_backend_entries",
+        lambda: [
+            (200, 1, "/app/miloco /py/python -m miloco.main"),  # 当前 launcher
+            (201, 200, "/py/python -m miloco.main"),  # 当前 python
+            (100, 1, "/app/miloco /py/python -m miloco.main"),  # 旧 launcher
+            (101, 100, "/py/python -m miloco.main"),  # 旧 python(还没 reparent)
+            (300, 1, "/py/python -m miloco.main"),  # 历史孤儿
+            (400, 999, "/dev/python -m miloco.main"),  # 用户 dev 实例
+        ],
+    )
+    killed: list[int] = []
+    monkeypatch.setattr(service, "_terminate", lambda pid, *a, **k: killed.append(pid))
+    # entries 已由 _miloco_backend_entries 按 uid/home 过滤；这里复核谓词直接放行。
+    monkeypatch.setattr(service, "_is_miloco_backend_proc", lambda pid: True)
+    monkeypatch.setattr(service, "_same_miloco_home", lambda pid: True)
+
+    service._reap_stale_backends({100, 101})
+
+    # python(101) 先于 launcher(100) 收：后者 waitpid 立即返回，少等一轮 grace。
+    assert killed == [101, 100, 300]
+
+
+def test_reap_stale_backends_reaps_descendants_without_snapshot(monkeypatch):
+    """start 场景没有旧 job 快照，只能靠 ppid==1 找根；启动器的 python 子进程必须
+    跟着一起收 —— 先杀启动器会让它被 reparent，本轮进程表里就对不上了。"""
+    monkeypatch.setattr(service, "_launchd_backend_pid", lambda: 200)
+    monkeypatch.setattr(
+        service,
+        "_miloco_backend_entries",
+        lambda: [
+            (200, 1, "/app/miloco /py/python -m miloco.main"),  # 当前 launcher
+            (201, 200, "/py/python -m miloco.main"),  # 当前 python
+            (100, 1, "/app/miloco /py/python -m miloco.main"),  # 上一轮残留的 launcher
+            (101, 100, "/py/python -m miloco.main"),  # 它的 python(父子关系还在)
+            (400, 999, "/dev/python -m miloco.main"),  # 用户 dev 实例
+        ],
+    )
+    killed: list[int] = []
+    monkeypatch.setattr(service, "_terminate", lambda pid, *a, **k: killed.append(pid))
+    monkeypatch.setattr(service, "_is_miloco_backend_proc", lambda pid: True)
+    monkeypatch.setattr(service, "_same_miloco_home", lambda pid: True)
+
+    service._reap_stale_backends(set())
+
+    assert killed == [101, 100]
+
+
+def test_reap_stale_backends_skips_when_current_job_unknown(monkeypatch):
+    """拿不到当前 job 主进程就分不清新旧实例 —— 宁可漏收，也不误杀刚起来的实例。"""
+    monkeypatch.setattr(service, "_launchd_backend_pid", lambda: None)
+    monkeypatch.setattr(
+        service,
+        "_miloco_backend_entries",
+        lambda: [(300, 1, "/py/python -m miloco.main")],
+    )
+    killed: list[int] = []
+    monkeypatch.setattr(service, "_terminate", lambda pid, *a, **k: killed.append(pid))
+
+    service._reap_stale_backends({300})
+
+    assert killed == []
+
+
+def test_miloco_backend_entries_scopes_to_uid_and_home(monkeypatch):
+    """候选集必须是「同 uid + 同 MILOCO_HOME」：别的用户的进程、同用户另一套
+    miloco(不同 home/端口) 都不能算进来。"""
+    uid = os.getuid()
+    monkeypatch.setattr(
+        service,
+        "_scan_ps_entries",
+        lambda: [
+            (111, 1, uid, "/py/python -m miloco.main"),  # 本实例
+            (222, 1, uid + 1, "/py/python -m miloco.main"),  # 别的用户
+            (333, 1, uid, "/py/python -m miloco.main"),  # 同用户另一套 home
+            (444, 1, uid, "/usr/sbin/nginx -g daemon off;"),  # 无关进程
+        ],
+    )
+    monkeypatch.setattr(service, "_same_miloco_home", lambda pid: pid != 333)
+
+    assert service._miloco_backend_entries() == [(111, 1, "/py/python -m miloco.main")]
+
+
+def test_same_miloco_home_fails_closed(monkeypatch, tmp_path):
+    monkeypatch.setattr(service, "miloco_home", lambda: tmp_path)
+    if sys.platform.startswith("linux"):
+        monkeypatch.setattr(service, "_read_proc_env_linux", lambda pid: None)
+        assert _REAL_SAME_MILOCO_HOME(123) is False
+        monkeypatch.setattr(
+            service,
+            "_read_proc_env_linux",
+            lambda pid: {"MILOCO_HOME": str(tmp_path)},
+        )
+        assert _REAL_SAME_MILOCO_HOME(123) is True
+        monkeypatch.setattr(
+            service, "_read_proc_env_linux", lambda pid: {"MILOCO_HOME": "/other"}
+        )
+        assert _REAL_SAME_MILOCO_HOME(123) is False
+    else:
+        monkeypatch.setattr(service, "_read_ps_env_macos", lambda pid: None)
+        assert _REAL_SAME_MILOCO_HOME(123) is False
+        monkeypatch.setattr(
+            service,
+            "_read_ps_env_macos",
+            lambda pid: f"python MILOCO_HOME={tmp_path} PATH=/bin",
+        )
+        assert _REAL_SAME_MILOCO_HOME(123) is True
+        monkeypatch.setattr(
+            service,
+            "_read_ps_env_macos",
+            lambda pid: "python MILOCO_HOME=/other PATH=/bin",
+        )
+        assert _REAL_SAME_MILOCO_HOME(123) is False
+
+
+def test_ps_env_matches_home_handles_spaces():
+    """macOS 的 ps eww 用空白分隔环境项；home 路径含空格时不能按 \\S+ 截断。
+    用「精确值 + 下一个 KEY= / 行尾」匹配。"""
+    expected = "/Volumes/My SSD/miloco"
+    assert service._ps_env_matches_home(
+        f"/py/python -m miloco.main HOME=/Users/cat "
+        f"MILOCO_HOME={expected} PATH=/bin",
+        expected,
+    )
+    # 只是前缀更长的另一个 home
+    assert not service._ps_env_matches_home(
+        "/py -m miloco.main MILOCO_HOME=/Volumes/My SSD/miloco2 PATH=/bin",
+        expected,
+    )
+    # 另一个 home
+    assert not service._ps_env_matches_home(
+        "/py -m miloco.main MILOCO_HOME=/Volumes/My SSD/other PATH=/bin",
+        expected,
+    )
+    # 最后一个环境项（行尾）
+    assert service._ps_env_matches_home(
+        f"/py -m miloco.main PATH=/bin MILOCO_HOME={expected}", expected
+    )
+
+
+def test_terminate_swallows_permission_error(monkeypatch):
+    """无权处理的 PID 只能跳过：start/restart 已经起好新实例后，不能因为清理
+    另一个用户的进程抛 PermissionError 而以 traceback 失败。
+
+    必须调用模块级保存的真实实现：autouse fixture 已把 service._terminate /
+    _kill_now 换成 no-op，直接调它们测不到新加的 except PermissionError。
+    """
+
+    def _kill(pid, sig):
+        raise PermissionError(pid)
+
+    monkeypatch.setattr(service.os, "kill", _kill)
+    _REAL_TERMINATE(123, grace=0.1)  # 不抛异常
+    _REAL_KILL_NOW(123)  # 同上
+
+
+def test_reap_snapshot_kills_only_snapshot_pids(monkeypatch):
+    """bootout 快照是精确账本：只收快照里的 PID，且必须同 uid + 命令行仍匹配
+    (防 PID 复用)；快照外的进程一个都不碰。"""
+    uid = os.getuid()
+    monkeypatch.setattr(
+        service,
+        "_scan_ps_entries",
+        lambda: [
+            (100, 1, uid, "/app/miloco /py/python -m miloco.main"),
+            (101, 100, uid, "/py/python -m miloco.main"),
+            (200, 1, uid, "/app/miloco /py/python -m miloco.main"),  # 不在快照
+            (300, 1, uid + 1, "/py/python -m miloco.main"),  # 别的用户
+        ],
+    )
+    killed: list[int] = []
+    monkeypatch.setattr(service, "_terminate", lambda pid, *a, **k: killed.append(pid))
+
+    service._reap_snapshot({100, 101, 300})
+
+    # python(101) 先收；100 是 launcher(ppid==1)，排后面。
+    assert killed == [101, 100]
+
+
+def test_launchd_reload_reaps_snapshot_before_bootstrap(monkeypatch):
+    """回收必须落在「job 已卸载」之后、「bootstrap」之前：旧实例卡死时仍占着
+    监听端口，等新实例起来、健康检查超时之后再收就太晚了。"""
+    order: list = []
+
+    def _fake_launchctl(*args):
+        order.append(args[0])
+        return _cp(0)
+
+    monkeypatch.setattr(service, "_launchctl", _fake_launchctl)
+    monkeypatch.setattr(service, "_launchd_is_loaded", lambda: False)
+    monkeypatch.setattr(
+        service,
+        "_reap_snapshot",
+        lambda stale, grace=service._REAP_GRACE_S: order.append(("reap", stale)),
+    )
+    monkeypatch.setattr(service, "_trim_launchd_stdio", lambda: order.append("trim"))
+
+    ok, err = service._launchd_reload({100, 101})
+
+    assert ok and err == ""
+    assert order == ["bootout", ("reap", {100, 101}), "trim", "bootstrap"]
+
+
+def test_launchd_stop_reaps_snapshot_after_unload(monkeypatch):
+    """stop 也要按快照收：就绪后端卡在 lifespan 关停、超过 ExitTimeOut 时，
+    launchd 只杀启动器，python 会带着感知继续跑。"""
+    reaped: list[set[int]] = []
+    monkeypatch.setattr(service, "_backend_ready", lambda cfg: True)
+    monkeypatch.setattr(service, "_launchd_backend_pid", lambda: 200)
+    monkeypatch.setattr(service, "_launchd_job_pids", lambda: {100, 101})
+    monkeypatch.setattr(service, "_reap_legacy_supervisord", lambda: [])
+    monkeypatch.setattr(service, "_launchd_is_loaded", lambda: False)
+    monkeypatch.setattr(service, "_wait_launchd_unload", lambda deadline: True)
+    monkeypatch.setattr(
+        service, "_reap_snapshot", lambda stale, grace=0: reaped.append(stale)
+    )
+    monkeypatch.setattr(service, "_trim_launchd_stdio", lambda: None)
+    monkeypatch.setattr(service, "_find_pid_by_port", lambda url: None)
+    monkeypatch.setattr(service, "_is_port_in_use", lambda url: False)
+    monkeypatch.setattr(service, "print_result", lambda p, pretty: None)
+
+    service._launchd_stop(_cfg(), pretty=False, quiet=True)
+
+    assert reaped == [{100, 101}]
+
+
+def test_launchd_restart_snapshots_old_job_and_reaps_after_health(monkeypatch):
+    """顺序必须是「bootout 前快照 → reload → 健康检查 → 回收」：快照取早了是空的，
+    回收放健康检查前则可能在新实例还没起来时误判/白杀。"""
+    order: list = []
+    monkeypatch.setattr(service, "_reap_legacy_supervisord", lambda: [])
+    monkeypatch.setattr(service, "_launcher_ready_or_exit", lambda pretty: None)
+    monkeypatch.setattr(service, "_server_cmd_or_exit", lambda pretty: ["python"])
+    monkeypatch.setattr(
+        service, "_launchd_job_pids", lambda: order.append("snapshot") or {100, 101}
+    )
+    monkeypatch.setattr(service, "_launchd_backend_pid", lambda: 200)
+    monkeypatch.setattr(service, "_generate_launchagent_plist", lambda cmd: None)
+    monkeypatch.setattr(
+        service,
+        "_launchd_reload",
+        lambda *a, **k: order.append("reload") or (True, ""),
+    )
+    monkeypatch.setattr(
+        service, "_wait_for_health", lambda *a, **k: order.append("health")
+    )
+    monkeypatch.setattr(
+        service, "_reap_stale_backends", lambda stale: order.append(("reap", stale))
+    )
+    monkeypatch.setattr(service, "_check_lnp_blocked", lambda pretty: None)
+    monkeypatch.setattr(service, "print_result", lambda p, pretty: None)
+
+    service._launchd_restart({"server": {"url": "http://127.0.0.1:1810"}}, pretty=False)
+
+    assert order == ["snapshot", "reload", "health", ("reap", {100, 101})]
 
 
 def test_launchd_restart_missing_launcher_does_not_touch_running_backend(monkeypatch):
@@ -815,9 +1174,11 @@ def test_reload_gives_up_when_job_never_unloads(monkeypatch):
 
 
 def test_bootout_wait_covers_launchd_exit_timeout():
-    """预算必须覆盖 launchd 的 ExitTimeOut（plist 未覆盖 → 默认 20s），
-    并与同文件 stop 的 30s grace 一个量级 —— 后端收管线/连接超个位数秒是常态。"""
-    assert service._LAUNCHD_BOOTOUT_WAIT_S >= 30.0
+    """plist 显式给 ExitTimeOut；CLI 等卸载的预算必须比它长 —— 否则 stop/restart
+    会在 launchd 还没决定杀启动器时先放弃等待，把「job 还没卸完」误判成已卸载。
+    同时 ExitTimeOut 要覆盖 backend 自己的有界关停（10s 等请求 + 10s perception）。"""
+    assert service._LAUNCHD_EXIT_TIMEOUT_S >= 25
+    assert service._LAUNCHD_BOOTOUT_WAIT_S > service._LAUNCHD_EXIT_TIMEOUT_S
 
 
 def _cfg():
