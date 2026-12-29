@@ -16,6 +16,8 @@ import { ApiError } from "@/api/client";
 import {
   realListActivity,
   realListDevices,
+  realListDevicesMeta,
+  realListDevicesFromState,
   realListDeviceMeta,
   _resetMiotHomeCache,
   realGetUsageStats,
@@ -1090,5 +1092,137 @@ describe("realListDeviceMeta — 任务详情的设备元数据", () => {
 
     const devices = await realListDevices();
     expect(devices[0]?.room).toBe(i18n.t("miot.unassigned"));
+  });
+});
+
+describe("realListDevicesMeta / realListDevicesFromState — 概览轻量列表与状态容器批量接口", () => {
+  // 两台设备：lamp 的完整状态在状态容器里；lock 不在容器里（刚重启还没对齐）。
+  // /home 元数据里 lamp 离线、lock 在线 —— 用来验证容器在线态覆盖 + 缺失设备退回元数据。
+  const homeDevices = [
+    {
+      did: "lamp-1",
+      name: "Desk Lamp",
+      online: false,
+      model: "lamp.model",
+      room: "Living Room",
+      category: "light",
+      spec: {
+        "prop.2.1": { format: "bool", type_name: "on" },
+        "prop.3.2": { format: "uint8", type_name: "brightness" },
+      },
+    },
+    {
+      did: "lock-1",
+      name: "Front Door",
+      online: true,
+      model: "lock.model",
+      room: "Entry",
+      category: "lock",
+      spec: {
+        "prop.2.1": {
+          format: "uint8",
+          type_name: "door-state",
+          value_list: [
+            { name: "Locked", value: 1 },
+            { name: "Unlocked", value: 2 },
+          ],
+        },
+      },
+    },
+  ];
+
+  const ok = (data: unknown) => ({ code: 0, message: "ok", data });
+  const home = ok({ devices: homeDevices, areas: [], scenes: [], persons: [] });
+
+  /** 记录请求 URL，按子串返回预设响应（其余 404）。 */
+  function mockRequests(table: Record<string, unknown>): string[] {
+    const urls: string[] = [];
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      urls.push(url);
+      for (const [key, body] of Object.entries(table)) {
+        if (url.includes(key)) {
+          return new Response(JSON.stringify(body), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+      }
+      return new Response("{}", { status: 404 });
+    }) as unknown as typeof fetch;
+    return urls;
+  }
+
+  it("轻量列表只拉 /home 元数据，缺状态不等于关机", async () => {
+    _resetMiotHomeCache();
+    const urls = mockRequests({ "/api/miot/home": home });
+
+    const devices = await realListDevicesMeta();
+    const lamp = devices.find((d) => d.did === "lamp-1");
+    expect(lamp).toBeDefined();
+    // 概览模式不逐台拉状态
+    expect(urls.some((u) => /\/devices\/[^/]+\/status/.test(u))).toBe(false);
+    expect(lamp!.online).toBe(false);
+    expect(lamp!.statusKind).toBe("offline");
+    // 没有属性 ≠ 开关是关的：mainSwitch 必须是 undefined 而不是 {current:false}
+    expect(lamp!.props).toEqual([]);
+    expect(lamp!.mainSwitch).toBeUndefined();
+  });
+
+  it("状态容器批量接口：一次取全，容器在线态优先，容器里没有的设备退回元数据", async () => {
+    _resetMiotHomeCache();
+    const urls = mockRequests({
+      "/api/miot/home": home,
+      "/api/miot/state/devices": ok({
+        devices: {
+          "lamp-1": { online: true, props: { "2.1": true, "3.2": 60 } },
+        },
+      }),
+    });
+
+    const devices = await realListDevicesFromState();
+    expect(urls.filter((u) => u.includes("/api/miot/state/devices"))).toHaveLength(1);
+    // 仍不逐台 /status
+    expect(urls.some((u) => /\/devices\/[^/]+\/status/.test(u))).toBe(false);
+
+    const lamp = devices.find((d) => d.did === "lamp-1");
+    expect(lamp).toBeDefined();
+    // 容器里的在线态比 /home 新（/home 说离线）
+    expect(lamp!.online).toBe(true);
+    expect(lamp!.mainSwitch).toEqual({ iid: "prop.2.1", current: true });
+    expect(lamp!.props.find((p) => p.iid === "prop.3.2")?.value).toBe(60);
+
+    const lock = devices.find((d) => d.did === "lock-1");
+    expect(lock).toBeDefined();
+    expect(lock!.online).toBe(true); // 容器里没有 → 退回 /home 元数据
+    expect(lock!.props).toEqual([]);
+    expect(lock!.mainSwitch).toBeUndefined();
+  });
+
+  it("state/devices 少了 devices 字段时不抛错，全部退回元数据", async () => {
+    _resetMiotHomeCache();
+    mockRequests({ "/api/miot/home": home, "/api/miot/state/devices": ok({}) });
+
+    const devices = await realListDevicesFromState();
+    expect(devices.map((d) => d.did).sort()).toEqual(["lamp-1", "lock-1"]);
+    expect(devices.every((d) => d.props.length === 0)).toBe(true);
+  });
+
+  it("容器有属性但缺 prop.2.1 叶子时，不把它当成开关是关的", async () => {
+    _resetMiotHomeCache();
+    mockRequests({
+      "/api/miot/home": home,
+      "/api/miot/state/devices": ok({
+        // 对齐时 2.1 那条读失败被单条丢弃，只剩亮度
+        devices: { "lamp-1": { online: true, props: { "3.2": 60 } } },
+      }),
+    });
+
+    const devices = await realListDevicesFromState();
+    const lamp = devices.find((d) => d.did === "lamp-1");
+    expect(lamp!.online).toBe(true);
+    // 缺叶子 ≠ 已关：不给 mainSwitch，按在线态展示
+    expect(lamp!.mainSwitch).toBeUndefined();
+    expect(lamp!.statusKind).toBe("connected");
   });
 });

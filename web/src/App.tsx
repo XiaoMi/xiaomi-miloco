@@ -9,7 +9,7 @@ import {
   listActivity,
   listOnDemandLogs,
   listCameras,
-  listDevices,
+  listDevicesMeta,
   listHomeEntries,
   listPersons,
   listPets,
@@ -38,7 +38,7 @@ import { OmniHealthBanner } from "./components/OmniHealthBanner";
 import { StatusRibbon } from "./components/StatusRibbon";
 import UpgradeNotice from "./components/UpgradeNotice";
 import { HeroNow } from "./components/HeroNow";
-import { DevicesByRoom } from "./components/DevicesByRoom";
+import { DevicesTab } from "./components/DevicesTab";
 import { ActivityFeed } from "./components/ActivityFeed";
 import { FamilyStrip } from "./components/FamilyStrip";
 import { PersonDrawer } from "./components/PersonDrawer";
@@ -175,7 +175,7 @@ function MainApp() {
   const scopeHomes = useAsync(() => listScopeHomes(homeId), [homeId], {
     errorLabel: t("app.loadScopeHomesFail"),
   });
-  const devices = useAsync(() => listDevices(homeId), [homeId], {
+  const devices = useAsync(() => listDevicesMeta(homeId), [homeId], {
     errorLabel: t("app.loadDevicesFail"),
   });
   const scenes = useAsync(() => listScenes(homeId), [homeId], {
@@ -355,7 +355,8 @@ function MainApp() {
         }
         return (
           <div className="space-y-6">
-            <DevicesByRoom
+            <DevicesTab
+              homeId={homeId}
               devices={devices.data}
               scenes={scenes.data}
               onChanged={() => {

@@ -112,7 +112,7 @@ interface MiotHome {
   persons: BackendPerson[];
 }
 
-// 首屏 useAsync 会并行触发 realHomeStatus / realListDevices / realListScenes，
+// 首屏 useAsync 会并行触发 realHomeStatus / realListDevicesMeta / realListScenes，
 // 三者底下都打 /api/miot/home。加一个 5s TTL 的请求级缓存避免重复打 backend
 // （后者会再去打小米云 MiOT API，慢 + 浪费配额）。
 // **5s 内返同一个 promise 是有意为之**——首屏 useAsync 并发触发 status/persons/devices
@@ -936,14 +936,77 @@ export async function realDeviceSpecs(): Promise<
   return byDid;
 }
 
+// 按 (room, name) 排序，避免 backend 返回顺序抖动。
+function sortDevices(rows: Device[]): Device[] {
+  return rows.sort((a, b) => {
+    if (a.room !== b.room) return a.room.localeCompare(b.room, "zh");
+    return a.name.localeCompare(b.name, "zh");
+  });
+}
+
+function toDevice(
+  d: BackendDevice,
+  props: BackendDeviceStatus["properties"],
+  withStatus: boolean,
+): Device {
+  const valueByIid = new Map(props.map((p) => [p.iid, p.value]));
+  const cat = mapCategory(d.category);
+  const dangerous = DANGEROUS_CATEGORIES.has(d.category ?? "");
+
+  // mainSwitch：约定 prop.2.1（开关）。除了 withStatus，还必须真的拿到了这个叶子 ——
+  // 状态容器按叶子稀疏（读失败 / 离线就没有），缺 2.1 是「没读到」而不是「已关」。
+  const mainSwitchSpec = d.spec?.["prop.2.1"];
+  const mainSwitch =
+    withStatus &&
+    mainSwitchSpec?.format === "bool" &&
+    valueByIid.has("prop.2.1")
+      ? {
+          iid: "prop.2.1",
+          current: Boolean(valueByIid.get("prop.2.1")),
+        }
+      : undefined;
+
+  const allProps: DeviceProperty[] = withStatus
+    ? Object.entries(d.spec ?? {})
+        .filter(([iid]) => iid.startsWith("prop."))
+        .map(([iid, spec]) => mapProp(iid, spec, valueByIid.get(iid)))
+    : [];
+  const statusKind: Device["statusKind"] = withStatus
+    ? deviceStatusKind(d, mainSwitch?.current, valueByIid)
+    : d.online
+      ? "connected"
+      : "offline";
+  const meta = mapDeviceMeta(d);
+
+  return {
+    did: meta.did,
+    name: meta.name,
+    category: cat,
+    // 设备页保留「未分配」分组：那是它自己的展示口径，与任务详情的括号无关
+    room: meta.room ?? cleanRoom(d.room),
+    online: d.online,
+    statusText: humanDeviceStatus(
+      d,
+      withStatus ? valueByIid : new Map(),
+      statusKind,
+    ),
+    statusKind,
+    dangerous,
+    mainSwitch,
+    props: allProps,
+  };
+}
+
 export async function realListDevices(): Promise<Device[]> {
   const r = await fetchMiotHome();
   const devices = r.data.devices;
 
   // 拉每个设备的属性 status；单个 2.5s 超时——超了就当空属性。
-  // 设备列表能立即出来，sheet 打开时再单独重新拉 status（TODO 后续做）。
   // 并发上限 6 路：30+ 设备的大户型同时打出 30 个请求会触发 MiOT 云端 -704
   // 限频（同 uid 约 10 QPS），导致部分设备属性静默丢失。
+  // 当前没有生产调用方：概览走 realListDevicesMeta，设备页走
+  // realListDevicesFromState（读状态容器）。保留作容器链路失效时的回退路径，
+  // 也仍被测试覆盖。
   const statusResults = await batchWithConcurrency(
     devices.map(
       (d) => () =>
@@ -960,48 +1023,56 @@ export async function realListDevices(): Promise<Device[]> {
     6,
   );
 
-  const mapped = devices.map((d, i) => {
-    const props = statusResults[i];
-    const valueByIid = new Map(props.map((p) => [p.iid, p.value]));
-    const cat = mapCategory(d.category);
-    const dangerous = DANGEROUS_CATEGORIES.has(d.category ?? "");
+  return sortDevices(
+    devices.map((d, i) => toDevice(d, statusResults[i], true)),
+  );
+}
 
-    // mainSwitch：约定 prop.2.1（开关）；只在它真的存在且 readable 时使用
-    const mainSwitchSpec = d.spec?.["prop.2.1"];
-    const mainSwitch =
-      mainSwitchSpec && mainSwitchSpec.format === "bool"
-        ? {
-            iid: "prop.2.1",
-            current: Boolean(valueByIid.get("prop.2.1") ?? false),
-          }
-        : undefined;
+/** 首屏用的轻量设备列表：只取设备元数据，不逐台打 /status。
+ *
+ * 概览页只需要设备名/分类/在线态（判有没有摄像头、给设备名映射），
+ * 131 台设备逐台拉状态会拖到十几秒。完整状态由设备 tab 在后台补。 */
+export async function realListDevicesMeta(): Promise<Device[]> {
+  const r = await fetchMiotHome();
+  return sortDevices(r.data.devices.map((d) => toDevice(d, [], false)));
+}
 
-    const allProps: DeviceProperty[] = Object.entries(d.spec ?? {})
-      .filter(([iid]) => iid.startsWith("prop."))
-      .map(([iid, spec]) => mapProp(iid, spec, valueByIid.get(iid)));
-    const statusKind = deviceStatusKind(d, mainSwitch?.current, valueByIid);
-    const meta = mapDeviceMeta(d);
+interface BackendDeviceState {
+  online: boolean | null;
+  props: Record<string, unknown>;
+}
 
-    return {
-      did: meta.did,
-      name: meta.name,
-      category: cat,
-      // 设备页保留「未分配」分组：那是它自己的展示口径，与任务详情的括号无关
-      room: meta.room ?? cleanRoom(d.room),
-      online: d.online,
-      statusText: humanDeviceStatus(d, valueByIid, statusKind),
-      statusKind,
-      dangerous,
-      mainSwitch,
-      props: allProps,
-    };
-  });
-
-  // 按 (room, name) 排序，避免 backend 返回顺序抖动
-  return mapped.sort((a, b) => {
-    if (a.room !== b.room) return a.room.localeCompare(b.room, "zh");
-    return a.name.localeCompare(b.name, "zh");
-  });
+/** 设备页用的完整属性：一次读状态容器快照，不逐台打 /status。
+ *
+ * 容器由启动对齐 + MiOT 属性推送维护，路径口径是 ``iot/device/<did>/prop/<iid>``，
+ * 属性名不带 ``prop.`` 前缀，这里补齐后再交给 ``toDevice``。
+ * 容器里没有的设备（刚重启还没对齐 / 离线）退回元数据的在线态展示 —— 不能把
+ * “没有属性”当成“开关是关的”。 */
+export async function realListDevicesFromState(): Promise<Device[]> {
+  const [home, state] = await Promise.all([
+    fetchMiotHome(),
+    apiFetch<Normal<{ devices: Record<string, BackendDeviceState> }>>(
+      "/api/miot/state/devices",
+    ),
+  ]);
+  const byDid = state.data.devices ?? {};
+  return sortDevices(
+    home.data.devices.map((d) => {
+      const s = byDid[d.did];
+      const entries = Object.entries(s?.props ?? {});
+      const props: BackendDeviceStatus["properties"] = entries.map(
+        ([iid, value]) => ({
+          iid: iid.startsWith("prop.") ? iid : `prop.${iid}`,
+          value,
+          code: 0,
+        }),
+      );
+      // 容器里的在线态比 /home 元数据新；有就用它。
+      const device =
+        s && typeof s.online === "boolean" ? { ...d, online: s.online } : d;
+      return toDevice(device, props, entries.length > 0);
+    }),
+  );
 }
 
 /** iid → 住户能读的名字。`prop_description` 是 miot spec 的英文原名，`description`

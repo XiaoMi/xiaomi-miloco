@@ -40,10 +40,10 @@ Agent 与规则引擎要能回答「客厅的灯现在是开还是关」「人�
         路径词表 iot/device/<did>/status/online
                  iot/device/<did>/prop/<siid>.<piid>
                     │
-        ┌───────────┼──────────────┐
-        ▼           ▼              ▼
-  规则引擎 iot 源  调试/排障端点   在线标志消费方
- （按 pattern 订阅）（stats / dump）
+        ┌───────────┼──────────────┬──────────────┐
+        ▼           ▼              ▼              ▼
+  规则引擎 iot 源  调试/排障端点   在线标志消费方   web 设备页
+ （按 pattern 订阅）（stats / dump）                （/state/devices 批量取数）
 ```
 
 **每笔写入都带来源标记**，排障时先看标记就知道该翻哪本日志：
@@ -110,12 +110,14 @@ Agent 与规则引擎要能回答「客厅的灯现在是开还是关」「人�
 
 ### 相关 API 路径
 
-`GET /api/miot/state/stats`（树规模、队列深度、各道闸拦下的次数）与 `GET /api/miot/state/dump`（按 pattern 的文本转储，每叶子一行、按路径排序，两次 dump 可直接 diff）。端点在 `miot/router.py`。
+`GET /api/miot/state/stats`（树规模、队列深度、各道闸拦下的次数）与 `GET /api/miot/state/dump`（按 pattern 的文本转储，每叶子一行、按路径排序，两次 dump 可直接 diff）。
+
+`GET /api/miot/state/devices` 按 did 聚合属性值 + 在线标志（只读容器、不访问米家云），供 web 设备页一次取全 —— 取代逐台 `/api/miot/devices/<did>/status`（会打云端 `get_prop`、撞同 uid 约 10 QPS 限频）。端点在 `miot/router.py`。
 
 ### 与其他模块的关系
 
 **上游**：属性值有两个来源 —— 启动对齐与上线补拉走**云端按需拉**；实时变化走**状态推送**。推送走哪条通道由 [设备控制](device-control.md#属性推送同样选路但按每台设备只有一个源) 决定（云端 MQTT 或本地中枢，按设备选一条源），容器这一层不区分，两种都落 `iot_push`。
 
-**下游**：规则引擎的 iot 源按 `iot/device/*/prop/*` 与 `iot/device/*/status/online` 两个 pattern 订阅，把当前值判成条件项的布尔；判不出来时置「未就绪」而**不是喂假** —— 假会驱动一次凭空的退出边沿。见 [规则自动化](rule-automation.md)。
+**下游**：规则引擎的 iot 源按 `iot/device/*/prop/*` 与 `iot/device/*/status/online` 两个 pattern 订阅，把当前值判成条件项的布尔；判不出来时置「未就绪」而**不是喂假** —— 假会驱动一次凭空的退出边沿。见 [规则自动化](rule-automation.md)。web 侧两条路径：概览只读 `/api/miot/home` 元数据（不碰容器），设备页用 `GET /api/miot/state/devices` 补全量快照。注意属性新鲜度取决于启动对齐 + 推送，推送断连期间会停在最后一次写值，页面目前没有过期提示。
 
 **互动**：scope 变更（切家庭 / 切号）由 `MiotService` 统一走「重建容器 → 建启用集 → 重新对齐」的顺序；设备移出当前家庭由 `MiotProxy` 的刷新路径做删除调和。
