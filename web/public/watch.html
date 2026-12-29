@@ -33,6 +33,23 @@
   #loading{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:#0a0a0a;color:#9ca3af;font-size:13px;pointer-events:none;transition:opacity .2s}
   #loading.hidden{opacity:0}
   main{position:relative}
+  /* 感知数码变焦框选：颜色/圆角/字号对齐 web/src/styles/theme.css 暗色 token。
+     仅在播放器展开时显示（body.zoom-ui-off 由父页面 postMessage 控制）。 */
+  #zoom-overlay{position:absolute;inset:0;z-index:5;pointer-events:none}
+  #zoom-overlay.active{pointer-events:auto;cursor:crosshair;touch-action:none}
+  #zoom-box{position:absolute;display:none;border:2px dashed #FF8533;background:rgba(255,133,51,.12);box-shadow:0 0 0 1px rgba(0,0,0,.5);pointer-events:none}
+  #zoom-box.visible{display:block}
+  #zoom-controls{position:absolute;top:10px;right:10px;z-index:6;display:flex;gap:8px;align-items:center}
+  #zoom-controls button{background:#FF8533;border:0;color:#1F1F1F;padding:7px 14px;border-radius:6px;font:inherit;font-size:14px;font-weight:600;cursor:pointer;box-shadow:0 1px 2px rgba(0,0,0,.4)}
+  #zoom-controls button:hover{background:#FFA86B}
+  #zoom-controls button:focus-visible{outline:2px solid rgba(255,133,51,.24);outline-offset:1px}
+  #zoom-controls button.secondary{background:#1F1F1F;color:#B5B5B5;border:1px solid #2A2A2A}
+  #zoom-controls button.secondary:hover{background:#2A2A2A;color:#F5F5F5}
+  #zoom-status{font-size:12px;line-height:1.45;color:#B5B5B5;background:rgba(22,22,22,.92);border:1px solid #2A2A2A;border-radius:6px;padding:5px 9px;max-width:260px}
+  #zoom-status:empty{display:none}
+  body.zoom-ui-off #zoom-controls,body.zoom-ui-off #zoom-box{display:none!important}
+  body.embedded #zoom-controls{top:8px;right:8px}
+  body.embedded #zoom-status{max-width:160px}
 </style>
 
 <header>
@@ -56,6 +73,12 @@
   <canvas id="v" width="1280" height="720"></canvas>
   <video id="vmse" class="hidden" muted autoplay playsinline></video>
   <div id="loading"></div>
+  <div id="zoom-overlay"><div id="zoom-box"></div></div>
+  <div id="zoom-controls">
+    <button id="zoom-select" type="button"></button>
+    <button id="zoom-reset" type="button" class="secondary"></button>
+    <span id="zoom-status"></span>
+  </div>
 </main>
 
 <!-- jmuxer:H.264 Annex-B NAL → fmp4 muxer,喂给 MSE 让 <video> 播。
@@ -74,7 +97,8 @@
 <script type="module">
 const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
-if (params.get("embedded") === "1") document.body.classList.add("embedded");
+const EMBEDDED = params.get("embedded") === "1";
+if (EMBEDDED) document.body.classList.add("embedded");
 
 // 语言:读主应用同源写入的 localStorage key,只识别显式 "en",其余一律中文。
 const LANG = (typeof localStorage !== "undefined" && localStorage.getItem("web:lang") === "en") ? "en" : "zh";
@@ -117,6 +141,15 @@ const I18N = {
     wsQuiet: (s) => `WS ${s}s 无消息，重连…`,
     decodeStalled: "解码停滞 8s+，重连…",
     connectingTo: (cam) => "正在连接 " + cam + "…",
+    zoomSelect: "框选变焦",
+    zoomCancel: "取消框选",
+    zoomReset: "重置",
+    zoomHint: "在画面上拖拽框选感知区域（任意比例）",
+    zoomSaving: "保存中…",
+    zoomSaved: "感知变焦已更新（实时画面不变）",
+    zoomCleared: "已清除变焦",
+    zoomFailed: (msg) => "保存变焦失败：" + msg,
+    zoomNoCamera: "请先选择摄像头",
   },
   en: {
     camPlaceholder: "Loading camera list…",
@@ -154,6 +187,15 @@ const I18N = {
     wsQuiet: (s) => `No WS messages for ${s}s, reconnecting…`,
     decodeStalled: "Decode stalled for 8s+, reconnecting…",
     connectingTo: (cam) => "Connecting to " + cam + "…",
+    zoomSelect: "Select zoom",
+    zoomCancel: "Cancel",
+    zoomReset: "Reset",
+    zoomHint: "Drag on the video to select a perception region (any aspect ratio)",
+    zoomSaving: "Saving…",
+    zoomSaved: "Perception zoom updated (live view unchanged)",
+    zoomCleared: "Zoom cleared",
+    zoomFailed: (msg) => "Failed to save zoom: " + msg,
+    zoomNoCamera: "Select a camera first",
   },
 };
 const t = (k, ...a) => { const v = I18N[LANG][k] ?? I18N.zh[k]; return typeof v === "function" ? v(...a) : v; };
@@ -440,6 +482,13 @@ function connect() {
   if (!token) { setState(t("missingToken"), true); return; }
   localStorage.setItem("miloco_camera_id", camId);
   localStorage.setItem("miloco_channel", channel);
+
+  // 框选变焦按摄像头独立：切换/重连时先清掉上一台机的框和提示，再加载当前机位。
+  setSelecting(false);
+  setZoomStatus("");
+  zoomState.rect = null;
+  showZoomBox(null);
+  void loadZoom(camId);
 
   const proto = location.protocol === "https:" ? "wss" : "ws";
   const url = `${proto}://${location.host}/api/miot/ws/video_stream`
@@ -803,6 +852,236 @@ async function ensureMseDecoder(firstKeyNAL, firstKeyTs) {
 
 
 
+// ── 感知数码变焦框选 ────────────────────────────────────────────────────────
+// 框选作用于「感知送 Omni」的画面，不影响这里的实时预览。坐标按整帧归一化
+// (0-1)，因此与显示尺寸/窗口大小无关，满足「按比例」框选。
+const zoomState = { rect: null, selecting: false, start: null, pointerId: null };
+const zoomOverlay = $("zoom-overlay");
+const zoomBox = $("zoom-box");
+
+function activeVideoEl() {
+  return $("v").classList.contains("hidden") ? $("vmse") : $("v");
+}
+
+function activeContentRect() {
+  const el = activeVideoEl();
+  if (!el) return null;
+  const r = el.getBoundingClientRect();
+  return r.width > 1 && r.height > 1 ? r : null;
+}
+
+function setZoomStatus(msg, isError) {
+  const el = $("zoom-status");
+  el.textContent = msg || "";
+  el.style.color = isError ? "#f87171" : "#a7f3d0";
+}
+
+function parseZoomRect(raw) {
+  if (!raw) return null;
+  const p = String(raw).split(",").map((v) => Number(v.trim()));
+  if (p.length !== 4 || p.some((n) => !Number.isFinite(n))) return null;
+  let [x, y, w, h] = p;
+  x = Math.min(Math.max(x, 0), 1);
+  y = Math.min(Math.max(y, 0), 1);
+  w = Math.min(Math.max(w, 0), 1 - x);
+  h = Math.min(Math.max(h, 0), 1 - y);
+  return w > 0 && h > 0 ? { x, y, w, h } : null;
+}
+
+function showZoomBox(rect) {
+  const r = activeContentRect();
+  if (!rect || !r) { zoomBox.classList.remove("visible"); return; }
+  const c = zoomOverlay.getBoundingClientRect();
+  zoomBox.style.left = (r.left - c.left + rect.x * r.width) + "px";
+  zoomBox.style.top = (r.top - c.top + rect.y * r.height) + "px";
+  zoomBox.style.width = (rect.w * r.width) + "px";
+  zoomBox.style.height = (rect.h * r.height) + "px";
+  zoomBox.classList.add("visible");
+}
+
+// 拖拽框的像素矩形：任意比例，只夹在画面内容区内。
+function dragRect(start, clientX, clientY, r) {
+  const clampX = (v) => Math.min(Math.max(v, r.left), r.right);
+  const clampY = (v) => Math.min(Math.max(v, r.top), r.bottom);
+  const sx = clampX(start.x), sy = clampY(start.y);
+  const cx = clampX(clientX), cy = clampY(clientY);
+  return {
+    x: Math.min(sx, cx),
+    y: Math.min(sy, cy),
+    w: Math.abs(cx - sx),
+    h: Math.abs(cy - sy),
+  };
+}
+
+function drawDrag(clientX, clientY) {
+  const r = activeContentRect();
+  if (!r || !zoomState.start) return;
+  const pr = dragRect(zoomState.start, clientX, clientY, r);
+  const c = zoomOverlay.getBoundingClientRect();
+  zoomBox.style.left = (pr.x - c.left) + "px";
+  zoomBox.style.top = (pr.y - c.top) + "px";
+  zoomBox.style.width = pr.w + "px";
+  zoomBox.style.height = pr.h + "px";
+  zoomBox.classList.add("visible");
+}
+
+function setSelecting(on) {
+  if (on && document.body.classList.contains("zoom-ui-off")) return;
+  zoomState.selecting = on;
+  zoomOverlay.classList.toggle("active", on);
+  $("zoom-select").textContent = on ? t("zoomCancel") : t("zoomSelect");
+  if (!on) {
+    zoomState.start = null;
+    zoomState.pointerId = null;
+    showZoomBox(zoomState.rect);
+  } else {
+    setZoomStatus(t("zoomHint"));
+  }
+}
+
+// 框选控件只在播放器展开时显示：父页面（LivePlayerPlaceholder）通过
+// postMessage 告知展开状态；独立打开 watch 页时默认显示。
+function setZoomUiVisible(visible) {
+  document.body.classList.toggle("zoom-ui-off", !visible);
+  if (!visible) {
+    setSelecting(false);
+  } else {
+    requestAnimationFrame(() => showZoomBox(zoomState.rect));
+  }
+}
+
+window.addEventListener("message", (ev) => {
+  if (ev.origin !== location.origin) return;
+  const data = ev.data;
+  if (data && data.type === "miloco-live-expanded") {
+    setZoomUiVisible(!!data.expanded);
+  }
+});
+
+async function loadZoom(camId) {
+  const token = resolveToken();
+  if (!token) return;
+  const wanted = (camId || "").trim();
+  if (!wanted) {
+    zoomState.rect = null;
+    showZoomBox(null);
+    return;
+  }
+  try {
+    const resp = await fetch(
+      `/api/admin/perception/zoom?did=${encodeURIComponent(wanted)}`,
+      { headers: { "Authorization": `Bearer ${token}` } },
+    );
+    const json = await resp.json();
+    if (!resp.ok || json.code !== 0) {
+      throw new Error(json.message || `HTTP ${resp.status}`);
+    }
+    // 请求期间用户可能已切走摄像头；丢弃过期响应，避免把上一台机的框画到新画面上。
+    if (($("cam") && $("cam").value) !== wanted) return;
+    zoomState.rect = parseZoomRect(json.data && json.data.rect);
+    showZoomBox(zoomState.rect);
+  } catch (e) {
+    console.warn("loadZoom failed:", e);
+  }
+}
+
+async function saveZoom(rect, camId) {
+  const token = resolveToken();
+  if (!token) return;
+  const did = (camId || "").trim();
+  if (!did) {
+    // 没有选中摄像头时不写全局配置：一次拖框会悄悄影响所有机位。
+    setZoomStatus(t("zoomNoCamera"), true);
+    return;
+  }
+  setZoomStatus(t("zoomSaving"));
+  try {
+    const body = rect
+      ? { did, x: rect.x, y: rect.y, w: rect.w, h: rect.h }
+      : { did, clear: true };
+    const resp = await fetch("/api/admin/perception/zoom", {
+      method: "PUT",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${token}`,
+      },
+      body: JSON.stringify(body),
+    });
+    const json = await resp.json().catch(() => ({}));
+    if (!resp.ok || json.code !== 0) {
+      throw new Error(json.detail || json.message || `HTTP ${resp.status}`);
+    }
+    zoomState.rect = rect;
+    showZoomBox(rect);
+    setZoomStatus(rect ? t("zoomSaved") : t("zoomCleared"));
+  } catch (e) {
+    setZoomStatus(t("zoomFailed", e.message || String(e)), true);
+  }
+}
+
+$("zoom-select").textContent = t("zoomSelect");
+$("zoom-reset").textContent = t("zoomReset");
+$("zoom-select").addEventListener("click", () => setSelecting(!zoomState.selecting));
+$("zoom-reset").addEventListener("click", () => {
+  setSelecting(false);
+  saveZoom(null, $("cam").value);
+});
+
+zoomOverlay.addEventListener("pointerdown", (ev) => {
+  if (!zoomState.selecting) return;
+  const r = activeContentRect();
+  if (!r) return;
+  if (ev.clientX < r.left || ev.clientX > r.right || ev.clientY < r.top || ev.clientY > r.bottom) return;
+  ev.preventDefault();
+  zoomState.start = { x: ev.clientX, y: ev.clientY };
+  zoomState.pointerId = ev.pointerId;
+  try { zoomOverlay.setPointerCapture(ev.pointerId); } catch (_) { /* ignore */ }
+  drawDrag(ev.clientX, ev.clientY);
+});
+
+zoomOverlay.addEventListener("pointermove", (ev) => {
+  if (!zoomState.selecting || !zoomState.start || ev.pointerId !== zoomState.pointerId) return;
+  drawDrag(ev.clientX, ev.clientY);
+});
+
+zoomOverlay.addEventListener("pointerup", (ev) => {
+  if (!zoomState.selecting || !zoomState.start || ev.pointerId !== zoomState.pointerId) return;
+  const r = activeContentRect();
+  const start = zoomState.start;
+  zoomState.start = null;
+  zoomState.pointerId = null;
+  if (!r) { setSelecting(false); return; }
+  const pr = dragRect(start, ev.clientX, ev.clientY, r);
+  const rect = {
+    x: (pr.x - r.left) / r.width,
+    y: (pr.y - r.top) / r.height,
+    w: pr.w / r.width,
+    h: pr.h / r.height,
+  };
+  if (rect.w < 0.02 || rect.h < 0.02) {
+    setZoomStatus(t("zoomHint"));
+    showZoomBox(zoomState.rect);
+    return;
+  }
+  setSelecting(false);
+  saveZoom(rect, $("cam").value);
+});
+
+zoomOverlay.addEventListener("pointercancel", () => {
+  if (!zoomState.start) return;
+  zoomState.start = null;
+  zoomState.pointerId = null;
+  showZoomBox(zoomState.rect);
+});
+
+if (typeof ResizeObserver !== "undefined") {
+  const zoomLayoutObserver = new ResizeObserver(() => showZoomBox(zoomState.rect));
+  zoomLayoutObserver.observe($("v"));
+  zoomLayoutObserver.observe($("vmse"));
+}
+window.addEventListener("resize", () => showZoomBox(zoomState.rect));
+setZoomUiVisible(!EMBEDDED);
+
 $("go").addEventListener("click", connect);
 $("refresh").addEventListener("click", refreshCameraList);
 // Always (re)connect on either selection change — covers both "switch while
@@ -836,6 +1115,7 @@ setInterval(() => {
     setState(t("missingToken"), true);
     return;
   }
+  // 框选变焦按摄像头独立：connect() 里拿到 camId 后再加载该机位的框。
   // wantedCam 来自 URL query,strip 控制字符防 setState/textContent 拼字符串
   // 显示乱码(住户复制错链接含 \r\n / \x00 等不可见字符);截 64 字符防恶意/误粘
   // 超长串撑爆 footer 横滚(米家 did 实际 ≤32 hex 字符)。

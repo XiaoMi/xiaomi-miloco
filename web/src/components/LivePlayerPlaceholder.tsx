@@ -39,6 +39,7 @@ export function LivePlayerPlaceholder({
   const [expanded, setExpanded] = useState(false);
   const [smallLoaded, setSmallLoaded] = useState(false);
   const modalSlotRef = useRef<HTMLDivElement>(null);
+  const iframeRef = useRef<HTMLIFrameElement>(null);
   const [rect, setRect] = useState<{
     top: number;
     left: number;
@@ -47,6 +48,15 @@ export function LivePlayerPlaceholder({
   } | null>(null);
 
   useEscClose(expanded, () => setExpanded(false));
+
+  // 把展开状态同步给 iframe 内的 watch.html：框选变焦控件只在展开时显示。
+  useEffect(() => {
+    if (!smallLoaded) return;
+    iframeRef.current?.contentWindow?.postMessage(
+      { type: "miloco-live-expanded", expanded },
+      window.location.origin,
+    );
+  }, [expanded, smallLoaded]);
 
   // (did, channel) 变才重算 src,平时稳定。useMemo 比 render 阶段写 ref 更标准,
   // concurrent mode 重跑 render 时也安全(useMemo 自动跟 deps 一致)。
@@ -163,6 +173,7 @@ export function LivePlayerPlaceholder({
         ) : (
           <>
             <iframe
+              ref={iframeRef}
               src={src}
               title={t("devices.liveView", { name: cameraName })}
               aria-hidden={useFixed ? undefined : "true"}

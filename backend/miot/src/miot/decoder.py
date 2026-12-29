@@ -18,6 +18,7 @@ from av.audio.codeccontext import AudioCodecContext
 from av.audio.frame import AudioFrame
 from av.audio.resampler import AudioResampler
 from av.codec import CodecContext
+from av.codec.hwaccel import HWAccel, hwdevices_available
 from av.packet import Packet
 from av.video.codeccontext import VideoCodecContext
 from av.video.frame import VideoFrame
@@ -28,6 +29,28 @@ from .tuning import DECODE_THREADS, SWSCALE_THREADS
 from .types import MIoTCameraCodec, MIoTCameraFrameData
 
 _LOGGER = logging.getLogger(__name__)
+
+# Hardware decode device priority. PyAV's HWAccel downloads hardware frames back
+# to system memory by default (is_hw_owned=False), so existing to_ndarray/to_rgb
+# consumers keep working unchanged.
+_HWACCEL_PRIORITY = ("videotoolbox", "vaapi", "cuda", "qsv", "d3d11va", "dxva2")
+
+
+def _make_hwaccel() -> HWAccel | None:
+    """Return a hardware decode device supported by this FFmpeg build, or None."""
+    try:
+        available = set(hwdevices_available())
+    except Exception as exc:  # pragma: no cover - defensive
+        _LOGGER.warning("hwaccel probing failed: %s", exc)
+        return None
+    for name in _HWACCEL_PRIORITY:
+        if name not in available:
+            continue
+        try:
+            return HWAccel(name)
+        except Exception as exc:  # pragma: no cover - defensive
+            _LOGGER.warning("hwaccel %s init failed: %s", name, exc)
+    return None
 
 
 # H.264 NAL unit types that contain an IDR coded slice.
@@ -183,6 +206,11 @@ class MIoTMediaDecoder(threading.Thread):
     _current_jpg_width: int
     _current_jpg_height: int
     _last_jpeg_ts: int
+    # BGR 解码帧回调的发射间隔(ms)；0=不限流。仅影响 _video_frame_callback
+    # (感知)，JPEG 预览/原始码流回调不受影响。高分辨率主码流下，每帧 4K→BGR
+    # 的 swscale 是 CPU 大头，而感知管线本来就会下采到 fps，按同一帧率转换即可。
+    _decode_frame_interval_ms: int
+    _last_bgr_ts: Optional[int]
 
     def __init__(
         self,
@@ -197,6 +225,7 @@ class MIoTMediaDecoder(threading.Thread):
         ] = None,
         enable_hw_accel: bool = False,
         enable_audio: bool = False,
+        decode_frame_interval_ms: int = 0,
         main_loop: Optional[asyncio.AbstractEventLoop] = None,
     ) -> None:
         super().__init__()
@@ -205,6 +234,8 @@ class MIoTMediaDecoder(threading.Thread):
         self._frame_interval = frame_interval
         self._enable_hw_accel = enable_hw_accel
         self._enable_audio = enable_audio
+        self._decode_frame_interval_ms = max(0, int(decode_frame_interval_ms or 0))
+        self._last_bgr_ts: Optional[int] = None
 
         self._video_callback = video_callback
         self._video_frame_callback = video_frame_callback
@@ -219,6 +250,8 @@ class MIoTMediaDecoder(threading.Thread):
 
         self._queue = MIoTMediaRingBuffer()
         self._video_decoder = None
+        self._video_codec_name: Optional[str] = None
+        self._hwaccel_failed = False
         self._audio_decoder = None
         self._resampler = None  # type: ignore
 
@@ -286,27 +319,119 @@ class MIoTMediaDecoder(threading.Thread):
                 return f"{codec_name}_v4l2m2m"
         return codec_name
 
+    def set_decode_frame_interval_ms(self, interval_ms: int) -> None:
+        """Hot-update the BGR emission interval (0 = unthrottled).
+
+        Live view registers a full-rate callback; the camera toggles this to 0
+        while that registration exists so live/recording is not limited to the
+        perception fps. Plain int assignment is safe across the decoder thread.
+        """
+        self._decode_frame_interval_ms = max(0, int(interval_ms or 0))
+
+    def _create_video_decoder(
+        self, codec_name: str, *, force_software: bool = False
+    ) -> VideoCodecContext:
+        """Create a video decoder, preferring the platform hardware device.
+
+        Falls back to software when no hardware device exists or the hardware
+        decoder cannot be initialised. PyAV's ``allow_software_fallback`` then
+        covers streams the device rejects at format negotiation time.
+        ``force_software`` is used after a decode-time hardware failure.
+        """
+        hwaccel = (
+            _make_hwaccel()
+            if self._enable_hw_accel and not force_software
+            else None
+        )
+        try:
+            decoder = VideoCodecContext.create(codec_name, "r", hwaccel=hwaccel)
+        except Exception as exc:
+            if hwaccel is None:
+                raise
+            _LOGGER.warning(
+                "hardware decoder init failed (%s), falling back to software: %s",
+                type(exc).__name__,
+                exc,
+            )
+            decoder = VideoCodecContext.create(codec_name, "r")
+        # 限解码线程数:默认 auto 按 CPU 核数开满,单路实时解码远用不满,多出来的
+        # 全是 idle worker。见 DECODE_THREADS。
+        decoder.thread_count = DECODE_THREADS
+        _LOGGER.info(
+            "video decoder created, codec=%s, hwaccel=%s (requested=%s)",
+            codec_name,
+            decoder.is_hwaccel,
+            hwaccel is not None,
+        )
+        return decoder
+
     def _on_video_callback(self, frame_data: MIoTCameraFrameData) -> None:
         if not self._video_decoder:
             # Create video decoder
             if frame_data.codec_id == MIoTCameraCodec.VIDEO_H264:
-                self._video_decoder = VideoCodecContext.create("h264", "r")
+                codec_name = "h264"
             elif frame_data.codec_id == MIoTCameraCodec.VIDEO_H265:
-                self._video_decoder = VideoCodecContext.create("hevc", "r")
+                codec_name = "hevc"
             else:
                 _LOGGER.error("unsupported video codec: %s, skipping frame", frame_data.codec_id)
                 return
-            # 限解码线程数:默认 auto 按 CPU 核数开满,单路实时解码远用不满,多出来的
-            # 全是 idle worker。见 DECODE_THREADS。
-            self._video_decoder.thread_count = DECODE_THREADS
-            _LOGGER.info("video decoder created, %s", frame_data.codec_id)
+            self._video_decoder = self._create_video_decoder(codec_name)
+            self._video_codec_name = codec_name
         pkt = Packet(frame_data.data)
-        frames: List[VideoFrame] = self._video_decoder.decode(pkt)  # type: ignore
+        try:
+            frames: List[VideoFrame] = self._video_decoder.decode(pkt)  # type: ignore
+        except Exception as exc:  # noqa: BLE001 - decoder thread must not die
+            # Hardware decode can pass format negotiation but still fail on a
+            # real packet (profile/stream incompatibility). Falling back here
+            # avoids a permanent reconnect loop: the camera would otherwise
+            # rebuild with the same hwaccel every time.
+            if (
+                self._enable_hw_accel
+                and not self._hwaccel_failed
+                and self._video_codec_name is not None
+            ):
+                self._hwaccel_failed = True
+                _LOGGER.warning(
+                    "hardware decode failed (%s), switching to software",
+                    exc,
+                )
+                try:
+                    self._video_decoder = self._create_video_decoder(
+                        self._video_codec_name, force_software=True
+                    )
+                    # 把触发失败的这个包重新喂给软解：如果它正好是带
+                    # SPS/PPS 的 IDR，新 decoder 可以立即配置；否则等下一个
+                    # IDR。丢掉它会让长 GOP 的流多等一个 GOP。
+                    frames = self._video_decoder.decode(pkt)  # type: ignore
+                except Exception as sw_exc:  # noqa: BLE001
+                    _LOGGER.error(
+                        "software decoder fallback failed: %s", sw_exc
+                    )
+                    return
+            else:
+                _LOGGER.warning("video decode error: %s", exc)
+                return
         decoded_unix_ms = int(time.time() * 1000)
-        # Emit decoded frames as BGR numpy arrays (no rate limiting).
+        # Rate-limit the BGR conversion path. Decoding still happens for every
+        # packet (inter-frame prediction needs it), but a 4K frame-to-BGR
+        # swscale costs real CPU and the perception pipeline downsamples to
+        # `fps` anyway. Memory buffers also hold far fewer frames this way.
+        emit_bgr = True
+        if self._decode_frame_interval_ms > 0 and frames:
+            ts = int(frame_data.timestamp)
+            last = self._last_bgr_ts
+            if (
+                last is not None
+                and ts >= last
+                and ts - last < self._decode_frame_interval_ms
+            ):
+                emit_bgr = False
+            else:
+                self._last_bgr_ts = ts
+        # Emit decoded frames as BGR numpy arrays.
         # Converting to ndarray HERE in the decoder thread avoids cross-thread
         # FFmpeg access — the main thread only ever sees numpy data.
-        if self._video_frame_callback and frames:
+        if emit_bgr and self._video_frame_callback and frames:
             for frame in frames:
                 try:
                     # 像素转换(swscale)默认按 CPU 核数开满 slice 线程池,而上下文每帧

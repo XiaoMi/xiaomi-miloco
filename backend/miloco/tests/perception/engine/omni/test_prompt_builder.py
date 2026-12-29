@@ -3142,7 +3142,7 @@ class TestAdaptiveResolution:
         from miloco.perception.engine.identity.gallery_composite import (
             encode_jpeg_bytes,
         )
-        from miloco.perception.engine.omni.prompt_builder import _resize_short_edge
+        from miloco.perception.engine.omni.prompt_builder import _resize_target_box
 
         np.random.seed(7)
         frames = [np.random.randint(0, 256, (480, 640, 3), dtype=np.uint8) for _ in range(5)]
@@ -3151,24 +3151,24 @@ class TestAdaptiveResolution:
         with p1, p2:
             content = self._content(packet=pkt, candidates=[])
         ref_bytes = self._ref_bytes(content)
-        assert ref_bytes == encode_jpeg_bytes(_resize_short_edge(frames[-1], 512))
-        assert ref_bytes != encode_jpeg_bytes(_resize_short_edge(frames[0], 512))
+        assert ref_bytes == encode_jpeg_bytes(_resize_target_box(frames[-1], 512))
+        assert ref_bytes != encode_jpeg_bytes(_resize_target_box(frames[0], 512))
 
-    def test_ref_frame_short_edge_follows_resolution(self):
-        # 参考帧短边跟用户分辨率档,不是硬编码 512 —— 否则用户降档也省不下参考帧的字节。
+    def test_ref_frame_target_box_follows_resolution(self):
+        # 参考帧按用户目标框缩放,不是硬编码 512 —— 否则用户降档也省不下参考帧的字节。
         from miloco.perception.engine.identity.gallery_composite import (
             encode_jpeg_bytes,
         )
-        from miloco.perception.engine.omni.prompt_builder import _resize_short_edge
+        from miloco.perception.engine.omni.prompt_builder import _resize_target_box
 
         np.random.seed(11)
         frames = [np.random.randint(0, 256, (480, 640, 3), dtype=np.uint8) for _ in range(5)]
         pkt = _adaptive_packet(frames=frames)
-        p1, p2 = self._patches(short_edge=256)  # 480 短边 → 会被缩到 256(512 档下不缩)
+        p1, p2 = self._patches(short_edge=256)  # 640x480 → 目标框 512x256 → 缩到 341x256
         with p1, p2:
             content = self._content(packet=pkt, candidates=[])
         ref_bytes = self._ref_bytes(content)
-        assert ref_bytes == encode_jpeg_bytes(_resize_short_edge(frames[-1], 256))
+        assert ref_bytes == encode_jpeg_bytes(_resize_target_box(frames[-1], 256))
         assert ref_bytes != encode_jpeg_bytes(frames[-1])  # 旧行为(硬编码 512 → 不缩)已改
 
     def test_pushes_crop_meta_with_wh_order(self):

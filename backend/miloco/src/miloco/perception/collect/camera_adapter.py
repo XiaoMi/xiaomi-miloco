@@ -35,6 +35,7 @@ from miloco.perception.collect.stream_buffer import (
     MultiTrackSyncBuffer,
     StreamFragment,
 )
+from miloco.perception.digital_zoom import apply_digital_zoom, parse_zoom_rect
 from miloco.perception.schema import (
     CameraConnection,
     DecodedAudioFrame,
@@ -58,6 +59,63 @@ def _monotonic_ms() -> int:
 def _unix_ms() -> int:
     """Unix epoch time in milliseconds."""
     return int(time.time() * 1000)
+
+
+def _zoom_inputs(did: str | None = None) -> tuple[
+    float, float, float, int, tuple[float, float, float, float] | None
+]:
+    """Read digital-zoom settings for the perception ingest path.
+
+    ``did`` 给出时优先读 ``digital_zoom_rects[did]``；该键存在即视为该机位的
+    独立配置（空串 = 显式不裁切），不再回落到全局 ``digital_zoom_rect``。
+    未命中独立条目时才使用全局值。
+
+    ``get_settings()`` is process-level cached, so changing these values from
+    the CLI takes effect after the backend restarts (``config set`` restarts by
+    default).
+    """
+    inp = (get_settings().perception.engine or {}).get("input", {}) or {}
+
+    def _f(key: str, default: float) -> float:
+        try:
+            return float(inp.get(key, default))
+        except (TypeError, ValueError):
+            return default
+
+    def _i(key: str, default: int) -> int:
+        try:
+            return int(inp.get(key, default))
+        except (TypeError, ValueError):
+            return default
+
+    # 入口短边默认跟随 Omni 的 video_short_edge，让上游对齐 Omni、Omni 端无需缩放。
+    short_edge = _i("digital_zoom_output_short_edge", 0)
+    if short_edge <= 0:
+        short_edge = _i("video_short_edge", 512)
+    if short_edge <= 0:
+        short_edge = 512
+
+    rects = inp.get("digital_zoom_rects", {}) or {}
+    # 多目相机的感知单元 did 是 ``{physical}:ch{n}``；网页按物理 DID 选框，
+    # 所以先查精确 key（未来的逐通道框选），再回落到物理 DID。
+    lookup_did = did
+    if did and did not in rects and ":ch" in did:
+        lookup_did = did.split(":ch", 1)[0]
+    per_camera = bool(lookup_did) and lookup_did in rects
+    rect_raw = (
+        rects.get(lookup_did, "")
+        if per_camera
+        else inp.get("digital_zoom_rect", "")
+    )
+
+    zoom = _f("digital_zoom", 1.0)
+    zoom_x = _f("digital_zoom_x", 0.5)
+    zoom_y = _f("digital_zoom_y", 0.5)
+    if per_camera:
+        # 独立机位条目完全接管：空串表示该机位不裁切，不回落全局中心变焦。
+        zoom, zoom_x, zoom_y = 1.0, 0.5, 0.5
+
+    return (zoom, zoom_x, zoom_y, short_edge, parse_zoom_rect(rect_raw))
 
 
 _CAMERA_TRACKS = ["decoded_video", "decoded_audio"]
@@ -122,9 +180,16 @@ class _CameraDeviceState:
     epoch_delta: int | None = None
     # 最近一帧视频的 monotonic wall_ms，静默检测用。
     last_video_frame_ms: int = 0
+    # 最近一次记录的 (源宽, 源高, 管线宽, 管线高)，仅在尺寸变化时打一条 INFO，
+    # 用来确认拉流画质/数码变焦配置生效，不逐帧刷日志。
+    logged_shape: tuple[int, int, int, int] | None = None
     # 订阅完成时刻的 monotonic wall_ms。首帧未到（last_video_frame_ms == 0）时
     # 替代它参与静默判定，给「等首帧」一个上界，见 _FIRST_FRAME_THRESHOLD_MS。
     connected_at_ms: int = 0
+    # 感知回调自身的抽帧间隔（ms）：直播 full_rate 订阅会把 decoder 的限流
+    # 临时关掉，Perception 侧仍按 fps 抽帧，避免把 20fps 的帧灌进 buffer。
+    perception_frame_interval_ms: int = 0
+    last_perception_ts: int | None = None
     generation: int = field(default_factory=lambda: next(_CONNECTION_GENERATIONS), init=False)
 
 
@@ -463,6 +528,14 @@ class CameraDeviceAdapter(BaseDeviceAdapter):
                 return
 
         collect_cfg = get_settings().perception.collect
+        input_cfg = (get_settings().perception.engine or {}).get("input", {}) or {}
+        try:
+            perception_fps = int(input_cfg.get("fps", 3))
+        except (TypeError, ValueError):
+            perception_fps = 3
+        perception_interval_ms = (
+            max(0, int(round(1000 / perception_fps))) if perception_fps > 0 else 0
+        )
 
         # did 是合成 did（多通道带 ``:ch{n}`` 后缀）；SDK 建流用物理 did + 通道号。
         physical_did, channel = split_channel_did(did)
@@ -478,6 +551,7 @@ class CameraDeviceAdapter(BaseDeviceAdapter):
                 buffer_full_action=collect_cfg.full_action,
             ),
         )
+        state.perception_frame_interval_ms = perception_interval_ms
         self._devices[did] = state
 
         # Subscribe decoded video frame stream (multi-reg)
@@ -802,10 +876,57 @@ class CameraDeviceAdapter(BaseDeviceAdapter):
                     # 避免 stale 回调虚高 SOURCE 节点的处理速率指标。
                     h.skip_rolling()
                     return
+                interval = state.perception_frame_interval_ms
+                window_ms = state.sync_buffer.window_ms
+                if interval > 0 and window_ms > 0:
+                    # 抽帧间隔最多等于窗口长度：保证每个窗口至少 1 帧，同时
+                    # 不会把配置的 fps 反向抬高（如 window=1s、fps=1 时仍是 1fps）。
+                    interval = min(interval, window_ms)
+                if interval > 0:
+                    last = state.last_perception_ts
+                    if (
+                        last is not None
+                        and ts >= last
+                        and ts - last < interval
+                    ):
+                        # 直播 full_rate 打开时 decoder 会全速发射；感知侧仍按
+                        # 配置 fps 抽帧，避免 buffer 被 20fps 的帧灌满。
+                        h.skip_rolling()
+                        return
+                    state.last_perception_ts = ts
                 wall_ms, unix_ms = self._calibrate(state, ts)
                 decode_latency_ms = self._compute_decode_latency(
                     recv_unix_ms, decoded_unix_ms
                 )
+                # Digital zoom + early downscale: crop (if zoomed) and shrink to
+                # the pipeline short edge before the frame enters the sync
+                # buffer, so high-resolution streams never accumulate there.
+                src_h, src_w = int(frame.shape[0]), int(frame.shape[1])
+                zoom, zoom_x, zoom_y, zoom_short_edge, zoom_rect = _zoom_inputs(did)
+                frame = apply_digital_zoom(
+                    frame,
+                    zoom=zoom,
+                    center_x=zoom_x,
+                    center_y=zoom_y,
+                    output_short_edge=zoom_short_edge,
+                    rect=zoom_rect,
+                )
+                out_h, out_w = int(frame.shape[0]), int(frame.shape[1])
+                shape_key = (src_w, src_h, out_w, out_h, zoom_rect)
+                if state.logged_shape != shape_key:
+                    state.logged_shape = shape_key
+                    logger.info(
+                        "camera %s source frame %dx%d -> pipeline %dx%d "
+                        "(zoom=%.2f, rect=%s, short_edge=%d)",
+                        did,
+                        src_w,
+                        src_h,
+                        out_w,
+                        out_h,
+                        zoom,
+                        zoom_rect,
+                        zoom_short_edge,
+                    )
                 decoded = DecodedVideoFrame(
                     frame=frame,
                     stream_ts=ts,

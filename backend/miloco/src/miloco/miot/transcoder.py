@@ -26,6 +26,59 @@ from numpy.typing import NDArray
 
 logger = logging.getLogger(__name__)
 
+# H.264 level limits: (level, MaxFS macroblocks, MaxMBPS macroblocks/s).
+# 4.1 shares 4.0's MaxMBPS but raises MaxBR; we pick the lowest level whose
+# frame-size and macroblock-rate limits both fit.
+_H264_LEVELS: tuple[tuple[str, int, int], ...] = (
+    ("4.0", 8192, 245760),
+    ("4.2", 8704, 522240),
+    ("5.0", 22080, 589824),
+    ("5.1", 36864, 983040),
+    ("5.2", 36864, 2073600),
+)
+
+
+LIVE_MAX_WIDTH = 1920
+LIVE_MAX_HEIGHT = 1080
+
+
+def fit_live_dimensions(
+    width: int,
+    height: int,
+    max_w: int = LIVE_MAX_WIDTH,
+    max_h: int = LIVE_MAX_HEIGHT,
+) -> tuple[int, int]:
+    """Fit a live-view/recording frame into at most 1920x1080.
+
+    Web display is 1080p; encoding a 4K main-stream frame at full rate is
+    CPU-bound on small hosts and unnecessary for the player. Aspect ratio is
+    preserved and both axes are even (yuv420p). Frames already within the
+    bound are returned unchanged.
+    """
+    if width <= max_w and height <= max_h:
+        return width, height
+    scale = min(max_w / max(1, width), max_h / max(1, height))
+    out_w = max(2, int(width * scale)) // 2 * 2
+    out_h = max(2, int(height * scale)) // 2 * 2
+    return out_w, out_h
+
+
+def h264_level_for(width: int, height: int, fps: int = 30) -> str:
+    """Smallest H.264 level that legitimately covers this frame rate/size.
+
+    Live view now runs on the high (often 4K) main stream; hard-coding 4.0
+    made the SPS declare a level that cannot represent 4K and browser
+    hardware decoders may reject it.
+    """
+    mb_w = (max(1, width) + 15) // 16
+    mb_h = (max(1, height) + 15) // 16
+    frame_mbs = mb_w * mb_h
+    mbs_per_sec = frame_mbs * max(1, fps)
+    for level, max_fs, max_mbps in _H264_LEVELS:
+        if frame_mbs <= max_fs and mbs_per_sec <= max_mbps:
+            return level
+    return "5.2"
+
 
 class H264LiveEncoder:
     """libx264 wrapper for per-camera live transcode.
@@ -73,10 +126,9 @@ class H264LiveEncoder:
         #   repeat-headers=1       prepend SPS/PPS to every IDR — critical so
         #                          late-joining browsers can configure on any
         #                          IDR boundary without server-side caching
-        #   level=4.0              hard-cap the declared H.264 level. 4.0
-        #                          covers up to 1080p@30 / 720p@60 — fits
-        #                          IPC streams comfortably and is universally
-        #                          supported by browser/hardware decoders
+        #   level=<dynamic>        smallest level covering this resolution at
+        #                          30fps (4.0 = 1080p@30, 5.1 = 4K@30), so the
+        #                          SPS is valid for high-bitrate main streams
         # thread_count=ENCODE_THREADS(=1) + sliced-threads=0 forces libx264 to
         # emit one NAL slice per frame. The default ultrafast preset on
         # multi-core hosts uses slice-based threading (multiple IDR slices per
@@ -84,13 +136,14 @@ class H264LiveEncoder:
         # Chrome on Linux — silently reject with OperationError, even though the
         # codec string is technically valid. Keeping it at 1 is also what makes
         # tune=zerolatency real (frame-level threading would buffer N frames).
+        level = h264_level_for(width, height, 30)
         codec.thread_count = ENCODE_THREADS
         codec.options = {
             "preset": "ultrafast",
             "tune": "zerolatency",
             "x264-params": (
                 f"keyint={self._gop}:min-keyint={self._gop}:"
-                "scenecut=0:bframes=0:repeat-headers=1:level=4.0:"
+                f"scenecut=0:bframes=0:repeat-headers=1:level={level}:"
                 "slices=1:sliced-threads=0"
             ),
         }
@@ -102,8 +155,9 @@ class H264LiveEncoder:
         # 否则跟新编码器的 SPS/PPS 时间基不一致。
         self._pts_counter = 0
         logger.info(
-            "H264 encoder opened %dx%d gop=%d preset=ultrafast tune=zerolatency",
-            width, height, self._gop,
+            "H264 encoder opened %dx%d gop=%d level=%s "
+            "preset=ultrafast tune=zerolatency",
+            width, height, self._gop, level,
         )
 
     def _encode_sync(

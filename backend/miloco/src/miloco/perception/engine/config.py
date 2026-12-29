@@ -8,6 +8,28 @@ from typing import Literal
 VisualInputMode = Literal["video", "image"]
 
 
+def _validate_zoom_rect(rect: str, *, name: str = "digital_zoom_rect") -> None:
+    """校验 ``"x,y,w,h"`` 归一化框选；空串表示不裁切，直接放行。"""
+    if not rect:
+        return
+    parts = [p.strip() for p in rect.split(",")]
+    if len(parts) != 4:
+        raise ValueError(f"{name} must be 'x,y,w,h', got {rect!r}")
+    try:
+        rx, ry, rw, rh = (float(p) for p in parts)
+    except ValueError as exc:
+        raise ValueError(f"{name} has non-numeric values: {rect!r}") from exc
+    if not (
+        0.0 <= rx <= 1.0
+        and 0.0 <= ry <= 1.0
+        and 0.0 < rw <= 1.0
+        and 0.0 < rh <= 1.0
+        and rx + rw <= 1.0001
+        and ry + rh <= 1.0001
+    ):
+        raise ValueError(f"{name} out of range: {rect!r}")
+
+
 @dataclass
 class InputConfig:
     # 帧率旋钮集中在此(+ settings.yaml 的 perception.engine.input 块),不在代码各处散落:
@@ -32,6 +54,24 @@ class InputConfig:
     # 故默认 low;identity 等细节敏感场景可经 CLI 切 high。运行时由 GeminiAdapter 实时读 settings。
     media_resolution: str = ""
     omni_visual_input_mode: VisualInputMode = "video"
+    # 拉流画质 / 数码变焦。运行时真值同样由感知入口(camera_adapter._on_decoded_video)
+    # 每帧读 settings 字典，不从这个 dataclass 字段读；这里保留字段只为接住
+    # settings.yaml / config.json 的键，避免 InputConfig(**input_cfg) 因未知键报错。
+    #   camera_video_quality —— low=子码流，high=主码流(变焦需要更高像素)
+    #   digital_zoom         —— 1.0=不裁切；>1 时按中心(或 x/y)裁切后缩到短边
+    #   digital_zoom_output_short_edge —— 裁切后送入 sync buffer 的**目标框高度**
+    #     (宽度=2×高度)；0=跟随 video_short_edge(Omni 目标框)，让上游对齐 Omni
+    camera_video_quality: str = "high"
+    digital_zoom: float = 1.0
+    digital_zoom_x: float = 0.5
+    digital_zoom_y: float = 0.5
+    digital_zoom_output_short_edge: int = 0
+    # 归一化框选 "x,y,w,h"（相对整帧，0-1）；非空时优先于 digital_zoom 的中心裁切。
+    # 由网页框选写入，支持任意宽高比。这是全局缺省值，仅在摄像头没有独立条目时生效。
+    digital_zoom_rect: str = ""
+    # 按摄像头 DID 的独立框选：命中时完全覆盖全局 digital_zoom_rect 与中心变焦
+    # （值为空串 = 该机位显式不裁切，不回落到全局）。网页框选按当前摄像头写入这里。
+    digital_zoom_rects: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.omni_visual_input_mode not in ("video", "image"):
@@ -39,6 +79,37 @@ class InputConfig:
                 "omni_visual_input_mode must be 'video' or 'image', got "
                 f"{self.omni_visual_input_mode!r}"
             )
+        if self.camera_video_quality not in ("low", "high"):
+            raise ValueError(
+                "camera_video_quality must be 'low' or 'high', got "
+                f"{self.camera_video_quality!r}"
+            )
+        if not 1.0 <= self.digital_zoom <= 16.0:
+            raise ValueError(
+                f"digital_zoom must be within 1.0-16.0, got {self.digital_zoom!r}"
+            )
+        for name in ("digital_zoom_x", "digital_zoom_y"):
+            value = getattr(self, name)
+            if not 0.0 <= value <= 1.0:
+                raise ValueError(f"{name} must be within 0.0-1.0, got {value!r}")
+        if self.digital_zoom_output_short_edge != 0 and not (
+            64 <= self.digital_zoom_output_short_edge <= 4096
+        ):
+            raise ValueError(
+                "digital_zoom_output_short_edge must be 0 (follow video_short_edge) "
+                f"or within 64-4096, got {self.digital_zoom_output_short_edge!r}"
+            )
+        _validate_zoom_rect(self.digital_zoom_rect)
+        for did, rect in (self.digital_zoom_rects or {}).items():
+            if not isinstance(did, str) or not did:
+                raise ValueError(
+                    "digital_zoom_rects keys must be non-empty camera DIDs"
+                )
+            if not isinstance(rect, str):
+                raise ValueError(
+                    f"digital_zoom_rects[{did!r}] must be a string, got {rect!r}"
+                )
+            _validate_zoom_rect(rect, name=f"digital_zoom_rects[{did!r}]")
 
 
 @dataclass

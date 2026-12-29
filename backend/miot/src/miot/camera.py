@@ -154,6 +154,10 @@ class MIoTCameraInstance:
         self._reconnect_timer = None
         self._reconnect_timeout = CAMERA_RECONNECT_TIME_MIN
         self._decoders = []
+        # BGR 发射间隔：默认按感知 fps 限流；只要该通道存在 full_rate 订阅
+        # （直播/录像），就把间隔切到 0，保证它们拿到完整帧率。
+        self._decode_frame_interval_ms = 0
+        self._full_rate_video_regs: Dict[int, set[int]] = {}
 
         model: str = camera_info.model
         channel_count: int = camera_info.channel_count
@@ -202,6 +206,7 @@ class MIoTCameraInstance:
         enable_audio: bool = False,
         enable_reconnect: bool = False,
         enable_record: bool = False,
+        decode_frame_interval_ms: int = 0,
     ) -> None:
         """Start camera."""
         channel_count: int = self._camera_info.channel_count or 1
@@ -222,7 +227,8 @@ class MIoTCameraInstance:
         self._enable_record = enable_record
 
         # Init decoders
-        for _ in range(channel_count):
+        self._decode_frame_interval_ms = max(0, int(decode_frame_interval_ms or 0))
+        for channel in range(channel_count):
             decoder = MIoTMediaDecoder(
                 frame_interval=self._frame_interval,
                 video_callback=self.__on_video_decode_callback,
@@ -231,6 +237,11 @@ class MIoTCameraInstance:
                 audio_frame_callback=self.__on_audio_frame_decode_callback,
                 enable_hw_accel=self._enable_hw_accel,
                 enable_audio=self._enable_audio,
+                decode_frame_interval_ms=(
+                    0
+                    if self._full_rate_video_regs.get(channel)
+                    else self._decode_frame_interval_ms
+                ),
                 main_loop=self._main_loop,
             )
             self._decoders.append(decoder)
@@ -443,23 +454,35 @@ class MIoTCameraInstance:
             return
         self._callbacks[reg_key].pop(str(reg_id), None)
 
+    def _apply_decode_interval(self, channel: int) -> None:
+        if channel >= len(self._decoders):
+            return
+        full_rate = bool(self._full_rate_video_regs.get(channel))
+        self._decoders[channel].set_decode_frame_interval_ms(
+            0 if full_rate else self._decode_frame_interval_ms
+        )
+
     async def register_decode_video_frame_async(
         self,
         callback: Callable[[str, VideoFrame, int, int, int, int], Coroutine],
         channel: int = 0,
         multi_reg: bool = False,
+        full_rate: bool = False,
     ) -> int:
         """Register camera decode video frame callback.
-        async def on_decode_video_frame_async(
-            did: str, frame: VideoFrame, ts: int, channel: int,
-            recv_unix_ms: int, decoded_unix_ms: int,
-        )
+
+        ``full_rate=True`` marks live-view/recording subscribers: while any
+        such registration exists on the channel, the decoder emits BGR at the
+        native stream rate instead of the perception-fps interval.
         """
         await self.__update_raw_data_register_status_async(channel=channel)
         reg_key: str = f"decode_video_frame.{channel}"
         self._callbacks.setdefault(reg_key, {})
         reg_id: int = self._alloc_reg_id(multi_reg)
         self._callbacks[reg_key][str(reg_id)] = callback
+        if full_rate:
+            self._full_rate_video_regs.setdefault(channel, set()).add(reg_id)
+            self._apply_decode_interval(channel)
         return reg_id
 
     async def unregister_decode_video_frame_async(
@@ -473,6 +496,10 @@ class MIoTCameraInstance:
         if reg_key not in self._callbacks:
             return
         self._callbacks[reg_key].pop(str(reg_id), None)
+        regs = self._full_rate_video_regs.get(channel)
+        if regs is not None:
+            regs.discard(reg_id)
+            self._apply_decode_interval(channel)
 
     async def register_decode_audio_frame_async(
         self,
@@ -1267,19 +1294,22 @@ class MIoTCamera:
         callback: Callable[[str, VideoFrame, int, int, int, int], Coroutine],
         channel: int = 0,
         multi_reg: bool = False,
+        full_rate: bool = False,
     ) -> int:
         """Register decode video frame.
-        async def on_decode_video_frame_async(
-            did: str, frame: VideoFrame, ts: int, channel: int,
-            recv_unix_ms: int, decoded_unix_ms: int,
-        )
+
+        ``full_rate=True`` keeps BGR emission at native stream rate for live
+        view/recording; perception registers without it and gets throttled.
         """
         if did not in self._camera_map:
             raise MIoTCameraError(f"camera not found, {did}")
         if channel < 0 or channel >= self._camera_map[did].camera_info.channel_count:
             raise MIoTCameraError(f"invalid channel, {did}, {channel}")
         return await self._camera_map[did].register_decode_video_frame_async(
-            callback=callback, channel=channel, multi_reg=multi_reg
+            callback=callback,
+            channel=channel,
+            multi_reg=multi_reg,
+            full_rate=full_rate,
         )
 
     async def unregister_decode_video_frame_async(

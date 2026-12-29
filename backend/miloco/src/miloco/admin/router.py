@@ -1779,3 +1779,101 @@ async def _save_perception_config(body: PerceptionConfigBody, current_user: str)
         update_shared_config(**update)
         payload = _perception_config_payload()
     return NormalResponse(code=0, message="ok", data=payload)
+
+
+# ─── 感知数码变焦框选 ────────────────────────────────────────────────────────
+
+
+class PerceptionZoomBody(BaseModel):
+    """归一化变焦框选（相对整帧 0-1）。``clear=true`` 时清除框选。"""
+
+    did: str | None = Field(
+        default=None,
+        max_length=64,
+        description="摄像头 DID；提供时读写该机位的独立框选，缺省沿用全局。",
+    )
+    clear: bool = False
+    x: float | None = Field(default=None, ge=0.0, le=1.0)
+    y: float | None = Field(default=None, ge=0.0, le=1.0)
+    w: float | None = Field(default=None, gt=0.0, le=1.0)
+    h: float | None = Field(default=None, gt=0.0, le=1.0)
+
+
+def _perception_zoom_state(did: str | None = None) -> dict:
+    inp = (get_settings().perception.engine or {}).get("input", {}) or {}
+    rects = inp.get("digital_zoom_rects", {}) or {}
+    if did and did in rects:
+        rect = rects.get(did, "")
+    else:
+        rect = inp.get("digital_zoom_rect", "")
+    return {
+        "did": did,
+        "rect": rect,
+        "rects": rects,
+        "zoom": inp.get("digital_zoom", 1.0),
+        "center_x": inp.get("digital_zoom_x", 0.5),
+        "center_y": inp.get("digital_zoom_y", 0.5),
+        "output_short_edge": inp.get("digital_zoom_output_short_edge", 480),
+        "camera_video_quality": inp.get("camera_video_quality", "high"),
+    }
+
+
+@router.get(
+    "/perception/zoom",
+    summary="感知数码变焦区域",
+    response_model=NormalResponse,
+)
+def get_perception_zoom(
+    did: str | None = Query(default=None, max_length=64),
+    current_user: str = Depends(verify_token),
+):
+    """返回当前感知变焦框选/倍数配置（网页框选 UI 用）。
+
+    带 ``did`` 时返回该机位的独立框选（没有独立条目则回落到全局值）；
+    不带 ``did`` 时保持旧行为，返回全局值。
+    """
+    return NormalResponse(code=0, message="ok", data=_perception_zoom_state(did))
+
+
+@router.put(
+    "/perception/zoom",
+    summary="设置感知数码变焦框选（热生效）",
+    response_model=NormalResponse,
+)
+async def set_perception_zoom(
+    body: PerceptionZoomBody, current_user: str = Depends(verify_token)
+):
+    """写入归一化框选并热生效：下一帧感知回调即读取新值，无需重启后端。
+
+    rect 支持任意宽高比；写入后优先于 ``digital_zoom`` 的中心裁切。
+    带 ``did`` 时只写该机位的独立条目（``clear=true`` 写空串，表示该机位
+    显式不裁切、不回落到全局）；不带 ``did`` 时保持旧的全局行为。
+    """
+    did = (body.did or "").strip() or None
+    if body.clear:
+        if did:
+            update = {"digital_zoom_rects": {did: ""}}
+        else:
+            update = {"digital_zoom_rect": "", "digital_zoom": 1.0}
+    else:
+        if None in (body.x, body.y, body.w, body.h):
+            raise HTTPException(
+                status_code=400, detail="x/y/w/h required unless clear=true"
+            )
+        x, y, w, h = float(body.x), float(body.y), float(body.w), float(body.h)
+        if x + w > 1.0001 or y + h > 1.0001:
+            raise HTTPException(status_code=400, detail="rect exceeds frame bounds")
+        rect = f"{x:.6f},{y:.6f},{w:.6f},{h:.6f}"
+        update = (
+            {"digital_zoom_rects": {did: rect}}
+            if did
+            else {"digital_zoom_rect": rect}
+        )
+    # 与 /perception-config 共用同一把写锁：update_shared_config 是
+    # read→deep-merge→write，无锁时并发保存不同机位会互相覆盖。
+    async with _perception_config_write_lock:
+        update_shared_config(perception={"engine": {"input": update}})
+    logger.info("perception digital zoom updated")
+    return NormalResponse(
+        code=0, message="ok", data=_perception_zoom_state(did)
+    )
