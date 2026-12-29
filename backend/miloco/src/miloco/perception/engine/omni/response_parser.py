@@ -345,6 +345,12 @@ def _parse_pet_identities(raw: Any) -> tuple[set[str], set[str]]:
     return high, mid
 
 
+# 部分模型把 hit 写在 reason 末尾。只匹配独立的否定标记，避免把普通描述当成判定。
+_INLINE_HIT_FALSE = re.compile(
+    r"(?:^|[,，;；])\s*hit\s*=\s*false[.。]?\s*$", re.IGNORECASE
+)
+
+
 def _parse_matched_rules(
     raw: Any,
     rule_name_to_id: "dict[str, str] | None" = None,
@@ -356,9 +362,12 @@ def _parse_matched_rules(
         if not isinstance(item, dict):
             continue
         # B 结构：hit=false = 模型评估为"未命中"（reason 是否定理由），直接丢弃、不触发下游。
-        # hit 缺省视作命中，兼容旧 prompt 输出（无 hit 字段）。
         hit = item.get("hit", True)
         if hit is False or (isinstance(hit, str) and hit.strip().lower() in ("false", "0", "no")):
+            continue
+        # 优先采用结构化 hit。旧格式没有 hit 时，除明确的否定标记外仍视作命中。
+        reason = str(item.get("reason", ""))
+        if "hit" not in item and _INLINE_HIT_FALSE.search(reason):
             continue
         # rule_name（模型照抄的完整规则名）→ 还原 rule_id（下游稳定键）；rule_name 一并存供展示
         name = str(item.get("rule_name", ""))
@@ -373,7 +382,7 @@ def _parse_matched_rules(
             MatchedRule(
                 rule_id=rid,
                 rule_name=name,
-                reason=str(item.get("reason", "")),
+                reason=reason,
             )
         )
     return result

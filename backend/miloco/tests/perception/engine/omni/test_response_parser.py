@@ -6,6 +6,7 @@ from miloco.perception.engine.omni.response_parser import (
     extract_json,
     parse_omni_response,
     parse_tier_c_verify_response,
+    try_extract_matched_rules,
 )
 
 
@@ -85,6 +86,40 @@ class TestParseOmniResponse:
         data = {"matched_rules": [{"rule_name": "[read] 阅读", "reason": "正在看书"}]}
         result = parse_omni_response(_wrap(json.dumps(data)))
         assert len(result.matched_rules) == 1
+
+    def test_inline_hit_false_in_full_and_streaming_responses(self):
+        data = {
+            "matched_rules": [
+                {"rule_name": "开门", "reason": "门仍然关闭，hit=false"},
+                {"rule_name": "开窗", "reason": "Window closed, HIT = false."},
+                {"rule_name": "开灯", "reason": "灯已亮", "hit": True},
+            ],
+        }
+        mapping = {"开门": "door", "开窗": "window", "开灯": "light"}
+        content = json.dumps(data, ensure_ascii=False)
+        result = parse_omni_response(_wrap(content), mapping)
+        assert [rule.rule_id for rule in result.matched_rules] == ["light"]
+        streamed = try_extract_matched_rules(content[:-1], mapping)
+        assert streamed is not None
+        assert [rule.rule_id for rule in streamed] == ["light"]
+
+    def test_inline_hit_fallback_respects_explicit_hit_and_legacy_reasons(self):
+        data = {
+            "matched_rules": [
+                {"rule_name": "explicit", "reason": "开门，hit=false", "hit": True},
+                {"rule_name": "middle", "reason": "上一轮 hit=false，本轮开门"},
+                {"rule_name": "unrelated", "reason": "cache_hit=false"},
+                {"rule_name": "legacy", "reason": "未见行人"},
+                {"rule_name": "marker", "reason": "hit=false"},
+            ],
+        }
+        result = parse_omni_response(_wrap(json.dumps(data)))
+        assert [rule.rule_name for rule in result.matched_rules] == [
+            "explicit",
+            "middle",
+            "unrelated",
+            "legacy",
+        ]
 
     def test_hit_string_false_dropped(self):
         """模型输出字符串 "false" 也被正确拦截。"""
