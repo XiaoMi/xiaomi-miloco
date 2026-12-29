@@ -70,6 +70,10 @@ class MultiTrackSyncBuffer:
             ``"drop"`` — drop the oldest ready window (FIFO).
             ``"clear"`` — clear entire buffer, keep only current fragment.
             ``"keep"`` — no backpressure, accumulate until manual clear.
+        required_tracks: Optional dynamic predicate returning the track names that
+            must be present for a window to become early-ready. ``None`` means all
+            ``track_names`` (legacy behavior). Used to drop the audio requirement
+            when the camera's mic is disabled.
     """
 
     def __init__(
@@ -80,6 +84,7 @@ class MultiTrackSyncBuffer:
         on_window_ready: Callable[[], None] | None = None,
         window_settle_ms: int = 500,
         buffer_full_action: str = "keep",
+        required_tracks: Callable[[], set[str]] | None = None,
     ):
         if not track_names:
             raise ValueError("track_names must not be empty")
@@ -92,6 +97,9 @@ class MultiTrackSyncBuffer:
         self._max_windows = max_windows
         self._on_window_ready = on_window_ready
         self._buffer_full_action = buffer_full_action
+        # 窗口 ready 判据里**必须到齐**的 track。None = 全部 track_names。
+        # 拾音关闭的相机可只要求 video，避免为一条永远不会来的 audio 轨道等 settle。
+        self._required_tracks = required_tracks
 
         # 丢包统计:put 路径累加,consume_drop_stats() 拉取增量后清零。
         # 全部在 self._lock 内读写。
@@ -173,7 +181,12 @@ class MultiTrackSyncBuffer:
                 continue
 
             win = self._windows[wkey]
-            all_tracks_present = win.tracks_seen >= self._track_names
+            required = (
+                set(self._required_tracks())
+                if self._required_tracks is not None
+                else self._track_names
+            )
+            all_tracks_present = win.tracks_seen >= required
             settled = current_wall_ms >= window_end + self._window_settle_ms
 
             if all_tracks_present or settled:

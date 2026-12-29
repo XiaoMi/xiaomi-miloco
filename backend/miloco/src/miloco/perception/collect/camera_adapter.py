@@ -467,6 +467,37 @@ class CameraDeviceAdapter(BaseDeviceAdapter):
         # did 是合成 did（多通道带 ``:ch{n}`` 后缀）；SDK 建流用物理 did + 通道号。
         physical_did, channel = split_channel_did(did)
 
+        def _required_tracks() -> set[str]:
+            """窗口 ready 时必须到齐的轨道。
+
+            拾音关闭（默认）时只要求 video：音轨即使仍被解码进 buffer 也不参与
+            窗口 ready 判据，因此不会为一条永远不会来的音轨白等 settle_ms。
+            拾音白名单实时读 KV，开/关下一窗即生效；多目相机只有 ch0 有 mic，
+            其余通道固定只要求 video。
+
+            这个 predicate 在 `_expire_old_windows` 的锁内、`put()` 回调路径上
+            执行；一旦它抛异常，窗口永远不会 ready、`_windows` 会无界累积帧。
+            所以读取失败时回退到旧行为（要求全部轨道），宁可慢也不能把管线卡死。
+            """
+            if channel != 0:
+                # 多目相机只有 ch0 有 mic；其他通道没有音频可等，也不该为
+                # 一次与己无关的 allow-list 查询在窗口 ready 路径上添延迟。
+                return {"decoded_video"}
+            try:
+                voice_allowed = self._miot_proxy.voice_allowed_camera_dids()
+                return (
+                    set(_CAMERA_TRACKS)
+                    if physical_did in voice_allowed
+                    else {"decoded_video"}
+                )
+            except Exception as e:  # noqa: BLE001 - 查询失败不能阻断窗口 ready
+                logger.warning(
+                    "voice allow-list read failed for %s: %s; "
+                    "requiring all tracks",
+                    did, e,
+                )
+                return set(_CAMERA_TRACKS)
+
         state = _CameraDeviceState(
             did=did,
             sync_buffer=MultiTrackSyncBuffer(
@@ -476,6 +507,7 @@ class CameraDeviceAdapter(BaseDeviceAdapter):
                 on_window_ready=self._on_window_ready,
                 window_settle_ms=collect_cfg.settle_ms,
                 buffer_full_action=collect_cfg.full_action,
+                required_tracks=_required_tracks,
             ),
         )
         self._devices[did] = state
