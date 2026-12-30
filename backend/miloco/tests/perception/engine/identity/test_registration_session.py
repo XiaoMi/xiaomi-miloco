@@ -213,6 +213,14 @@ class TestPendingTTL:
 
 
 class TestSessionsHistoryAndRollback:
+    def test_mixed_capture_units_sorted_before_limit(self, mgr):
+        member_id = "77777777-7777-4777-8777-777777777777"
+        for ts in (1_700_000_000_000.0, 1_700_000_008.0):
+            candidate = _make_candidate(score=1.0, phash=0, ts=ts, reid_emb=_emb(1))
+            mgr.commit_oneshot([candidate], source="from_media", member_id=member_id)
+        latest = mgr.list_sessions(member_id=member_id, limit=1)
+        assert latest[0].created_at == 1_700_000_008.0
+
     def test_list_sessions(
         self, mgr: RegistrationSessionManager, lib: IdentityLibrary,
     ):

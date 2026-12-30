@@ -37,6 +37,35 @@ def _make_engine(lib: IdentityLibrary) -> IdentityEngine:
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prior", ["no_person", "unknown", "confirmed"])
+async def test_pending_restart_uses_window_time(lib, prior):
+    """框移动、出现成员候选、重审矛盾三条路径都从当前窗口起算 60 秒。"""
+    engine = _make_engine(lib)
+    st = TrackIdentityState(track_id=7, status=prior)
+    engine._states[7] = st
+    if prior == "no_person":
+        st.no_person_anchor_bbox = (0, 0, 50, 100)
+    elif prior == "confirmed":
+        st.committed_person_id = "A"
+        st.consecutive_recheck_unmatched = engine.config.stability.hysteresis_unmatched_count - 1
+
+    start = 1_700_000_000.25  # 回放窗口，故意与本机墙钟不同
+    tracks = [{"id": 7, "xyxy": (200, 0, 250, 100)}]
+    await engine.process(tracks, None, frame_index=1000, now_ts=start)
+    await engine.deliver_fused_response([{"track_id": 7, "person_id": "B", "confidence": 0.75}])
+    assert st.status == "pending"
+    assert st.pending_started_ts == start
+
+    # 连续缺答使翻转路径释放旧名，但不能重置等待起点。
+    for elapsed in (8, 16, 59.999):
+        await engine.process(tracks, None, frame_index=1000 + int(elapsed), now_ts=start + elapsed)
+        assert st.status == "pending"
+        await engine.deliver_fused_failure("timeout")
+    await engine.process(tracks, None, frame_index=1060, now_ts=start + 60)
+    assert st.status == "unknown"
+
+
 class TestFlipOutcomes:
     """设计 §7 三种翻转结局(均从"退回 pending 预存第 1 票"的真实态起):
     成员高置信→黏 1 窗 commit B; 陌生人→黏 2 窗 commit unknown; omni 乱跳→黏满 2 窗放手。
@@ -78,9 +107,39 @@ class TestFlipOutcomes:
         assert st.reverted_from_confirmed is False     # commit 清翻转态(非放手)
 
     @pytest.mark.asyncio
+    async def test_missing_recheck_preserves_confirmed_member(self, lib):
+        engine = _make_engine(lib)
+        st = TrackIdentityState(
+            track_id=7, status="confirmed", committed_person_id="A",
+            inflight=True, write_eligible_count=2,
+        )
+        engine._states[7] = st
+        await engine._make_on_result(now_ts=100.0)(OmniIdentityResult(
+            track_id=7, person_id=None, confidence=0.0, omni_answered=False,
+        ))
+        assert not st.inflight and st.write_eligible_count == 0
+        assert st.status == "confirmed" and st.committed_person_id == "A"
+
+    @pytest.mark.asyncio
+    async def test_missing_rechecks_release_old_name_without_unknown_votes(self, lib):
+        engine = _make_engine(lib)
+        st = self._reverted_state(7, candidate=None, best_conf=0.1)
+        engine._states[7] = st
+        on_result = engine._make_on_result(now_ts=100.0)
+        for _ in range(engine.config.stability.flip_sticky_max_recheck):
+            st.inflight = True
+            await on_result(OmniIdentityResult(
+                track_id=7, person_id=None, confidence=0.0, omni_answered=False,
+            ))
+            assert not st.inflight
+        assert not st.reverted_from_confirmed
+        assert st.status == "pending"
+        assert st.stability_count == 1
+
+    @pytest.mark.asyncio
     async def test_jitter_releases_after_max_recheck(self, lib):
         """omni 乱跳(候选每窗切换, stability 卡在 1, 永不达门): 黏满 flip_sticky_max_recheck=2
-        窗 → 放手, 交还正常状态机(不无限黏旧名, 防 ID-switch)。也覆盖 omni 持续漏报合成 None 的情形。"""
+        窗 → 放手, 交还正常状态机(不无限黏旧名, 防 ID-switch)。"""
         engine = _make_engine(lib)
         st = self._reverted_state(7, candidate="B")
         engine._states[7] = st

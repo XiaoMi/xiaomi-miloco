@@ -2,8 +2,11 @@
 
 import numpy as np
 import pytest
-from miloco.perception.engine.config import IdentityConfig
+from miloco.perception.engine.config import IdentityConfig, IdentityEngineConfig
+from miloco.perception.engine.identity.dispatcher import FusedDispatcher
+from miloco.perception.engine.identity.engine import IdentityEngine
 from miloco.perception.engine.identity.identity import run_identity
+from miloco.perception.engine.identity.library import IdentityLibrary
 from miloco.perception.engine.identity.tracking_service import (
     MockTrackingService,
     create_default_mock_response,
@@ -59,3 +62,79 @@ class TestEdgeOrchestrator:
         # motion_analyzer 已停用，scene_motion 固定为 STATIC
         assert result.scene_motion == MotionState.STATIC
         assert len(result.targets) == 1
+
+
+@pytest.fixture
+def identity_windows(tmp_path):
+    """同一条轨迹跨窗口运行，只有跟踪结果和模型回复用合成数据。"""
+    dispatcher = FusedDispatcher()
+    config = IdentityEngineConfig(tier_c_verify_enabled=False)
+    engine = IdentityEngine(config, IdentityLibrary(tmp_path), dispatcher)
+    service = MockTrackingService(create_default_mock_response())
+    packet = _make_gate_packet()
+    offset = 0
+
+    async def process(elapsed_ms):
+        nonlocal offset
+        packet.timestamp = 1_700_000_000_000 + elapsed_ms
+        result = await run_identity(packet, IdentityConfig(), service, engine, offset)
+        offset += len(packet.frames)
+        assert result.timestamp == packet.timestamp
+        return engine.get_state(result.targets[0].track_id)
+
+    return process, dispatcher
+
+
+async def test_pending_timeout_uses_seconds(identity_windows):
+    process, dispatcher = identity_windows
+    for elapsed_ms in (0, 8_000, 40_000, 59_999):
+        state = await process(elapsed_ms)
+        assert state.status == "pending"
+        assert state.inflight
+        await dispatcher.deliver_failure("timeout")
+        assert not state.inflight
+        assert state.stability_count == 0
+    assert (await process(60_000)).status == "unknown"
+
+
+async def test_missing_assignment_preserves_member_votes(identity_windows):
+    process, dispatcher = identity_windows
+    member = [{"track_id": 1, "person_id": "member", "confidence": 0.75}]
+    for i, response in enumerate([member, [], member, member]):
+        state = await process(i * 8_000)
+        await dispatcher.deliver_response(response)
+        assert not state.inflight
+    assert state.status == "confirmed"
+    assert state.committed_person_id == "member"
+
+
+async def test_explicit_unknown_still_counts(identity_windows):
+    process, dispatcher = identity_windows
+    for i in range(3):
+        state = await process(i * 8_000)
+        await dispatcher.deliver_response([{"track_id": 1, "person_id": None, "confidence": 0.1}])
+        assert state.stability_count == i + 1
+    assert state.status == "unknown"
+
+
+@pytest.mark.parametrize("gap", ["missing", "timeout"])
+async def test_no_person_requires_consecutive_answers(identity_windows, gap):
+    process, dispatcher = identity_windows
+    no_person = [{"track_id": 1, "no_person": True}]
+    state = await process(0)
+    await dispatcher.deliver_response(no_person)
+    assert state.no_person_vote_count == 1
+
+    await process(8_000)
+    if gap == "missing":
+        await dispatcher.deliver_response([])
+    else:
+        await dispatcher.deliver_failure("timeout")
+    assert state.no_person_vote_count == 0
+
+    await process(16_000)
+    await dispatcher.deliver_response(no_person)
+    assert state.status == "pending"
+    await process(24_000)
+    await dispatcher.deliver_response(no_person)
+    assert state.status == "no_person"

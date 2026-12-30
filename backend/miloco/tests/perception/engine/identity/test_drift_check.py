@@ -140,6 +140,15 @@ class TestRecentTierCCentroid:
         c, n, kind = lib.get_person_recent_tier_c_centroid(_PID, _CAM, 900.0, _NOW)
         assert c is None and n == 0 and kind == "none"
 
+    def test_legacy_millisecond_captures_expire(self, lib):
+        # 旧引擎传入毫秒，保存文件名时又乘了一次 1000。
+        _write_tier_c(lib, _PID, _CAM, (_NOW - 1000) * 1000, _unit(0))
+        _write_tier_c(lib, _PID, _CAM, (_NOW - 10) * 1000, _unit(1))
+        _write_tier_c(lib, _PID, _CAM, _NOW - 5, _unit(1))
+        c, n, kind = lib.get_person_recent_tier_c_centroid(_PID, _CAM, 900.0, _NOW)
+        assert (n, kind) == (2, "tierc")
+        np.testing.assert_allclose(c, _unit(1))
+
     def test_cam_isolation(self, lib):
         """A 相机的 tier_c 不被 B 相机取到。"""
         _write_tier_c(lib, _PID, "cam-A", _NOW - 10, _unit(0))

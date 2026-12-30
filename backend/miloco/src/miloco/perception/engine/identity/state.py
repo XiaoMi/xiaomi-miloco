@@ -145,6 +145,12 @@ def pick_commit_threshold(
     return lo
 
 
+def _enter_pending(state: TrackIdentityState, now_ts: float | None) -> None:
+    """首次识别和重审都以当前窗口的秒时间戳起算，与 check_pending_timeout 同源。"""
+    state.status = "pending"
+    state.pending_started_ts = now_ts if now_ts is not None else time.time()
+
+
 def promote_to_pending(state: TrackIdentityState, now_ts: float | None = None) -> None:
     """SortTracker 首次 confirm 一个 track 时调用——状态从 none → pending。
 
@@ -152,8 +158,7 @@ def promote_to_pending(state: TrackIdentityState, now_ts: float | None = None) -
     """
     if state.status != "none":
         return
-    state.status = "pending"
-    state.pending_started_ts = now_ts if now_ts is not None else time.time()
+    _enter_pending(state, now_ts)
 
 
 def record_no_person(
@@ -206,6 +211,7 @@ def clear_no_person_on_motion(
     current_bbox: tuple[int, int, int, int] | None,
     displacement_ratio: float,
     min_abs_px: float,
+    now_ts: float | None = None,
 ) -> bool:
     """no_person track 相对锚点 bbox 明显移动 → 回 pending 重新识别。
 
@@ -220,25 +226,18 @@ def clear_no_person_on_motion(
         return False
     if not _bbox_moved(state.no_person_anchor_bbox, current_bbox, displacement_ratio, min_abs_px):
         return False
-    state.status = "pending"
-    state.no_person_vote_count = 0
-    state.no_person_anchor_bbox = None
-    state.pending_started_ts = time.time()
+    clear_no_person_to_pending(state, now_ts)
     return True
 
 
 def clear_no_person_to_pending(state: TrackIdentityState, now_ts: float | None = None) -> None:
-    """no_person track 被慢重审判到"人"（收到非 no_person 的 omni 结果）→ 回 pending 重新识别。
+    """no_person 框明显移动或慢重审判到人时，解除抑制并重新识别。
 
-    与 ``clear_no_person_on_motion`` 并列的第二条解除通道：那条靠"框移动"（会动的真人），这条
-    靠"重审真看到人"（一动不动、只能靠 ``needs_omni_call`` 慢周期重审兜底的真人）。转 pending 后
-    needs_omni_call 对 pending 走"下窗即派"，几秒内即可重新 commit 出去；真静止误检物体每次重审
-    仍判 no_person、走不到这里，故不会因此复发"陌生人"幻觉。
+    静止的真人靠慢周期重审兜底。回到 pending 后，下一窗即可重新派发识别。
     """
-    state.status = "pending"
+    _enter_pending(state, now_ts)
     state.no_person_vote_count = 0
     state.no_person_anchor_bbox = None
-    state.pending_started_ts = now_ts if now_ts is not None else time.time()
 
 
 def update_evidence(
@@ -246,6 +245,7 @@ def update_evidence(
     candidate_person_id: str | None,
     confidence: float,
     config: StabilityConfig,
+    now_ts: float | None = None,
 ) -> bool:
     """新的 omni 识别证据到达时更新 state。
 
@@ -253,6 +253,7 @@ def update_evidence(
         state:                被更新的 track state
         candidate_person_id:  omni 给出的 person_id；None 表示 omni 输出 unknown 类
         confidence:           omni 给出的 conf
+        now_ts:               当前窗口的时间戳（秒），用于重新进入 pending 时计时
 
     Returns:
         True 如果该次更新触发了 commit（status: pending → confirmed），否则 False。
@@ -326,12 +327,9 @@ def update_evidence(
     # 走不到这里的 "if status == 'unknown'" 自加路径。所以 unknown_recheck_count
     # 的递增统一在上面 commit branch 内做; 这里只处理 status 转移 + 切回 pending 归零。
     if state.status == "none":
-        state.status = "pending"
+        _enter_pending(state, now_ts)
     elif state.status == "unknown" and candidate_person_id is not None:
-        state.status = "pending"
-        # 重置 pending 起始时间——否则会沿用最初进入 pending 时的旧时间戳，
-        # 下一窗口 check_pending_timeout 立即触发 timeout，把刚累积的证据冲掉。
-        state.pending_started_ts = time.time()
+        _enter_pending(state, now_ts)
         state.unknown_recheck_count = 0  # 切回 pending,重审计数归零
     return False
 
@@ -343,6 +341,7 @@ def apply_recheck_result(
     config: StabilityConfig,
     is_dup_id: bool = False,
     face_visible: bool | None = None,
+    now_ts: float | None = None,
 ) -> bool:
     """confirmed 状态下的周期重审结果应用。结果分三类处理 (tier_c 污染修复)：
 
@@ -369,7 +368,7 @@ def apply_recheck_result(
 
     if state.status != "confirmed":
         # 非 confirmed 状态不应当进重审，回退到普通 update_evidence
-        update_evidence(state, candidate_person_id, confidence, config)
+        update_evidence(state, candidate_person_id, confidence, config, now_ts=now_ts)
         return state.status != "confirmed"
 
     # 把低置信视为 unknown (弃权)
@@ -397,11 +396,7 @@ def apply_recheck_result(
     state.write_eligible_count = 0
 
     if state.consecutive_recheck_unmatched >= config.hysteresis_unmatched_count:
-        # 退回 pending
-        state.status = "pending"
-        # 重置 pending 起始时间——否则旧时间戳会让 next check_pending_timeout 立即击杀，
-        # 与 update_evidence 的 unknown→pending pattern 同源。
-        state.pending_started_ts = time.time()
+        _enter_pending(state, now_ts)
         state.candidate_person_id = candidate_person_id
         state.stability_count = 1
         state.write_eligible_count = 0       # 退回 pending: 攒库从头 (重新 confirmed 后才再攒)

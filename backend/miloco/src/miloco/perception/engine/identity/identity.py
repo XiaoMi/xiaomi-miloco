@@ -85,7 +85,8 @@ async def run_identity(
             tracking_results=_to_tracking_dicts(tracking_resp.object_info),
             latest_frame=latest_frame,
             frame_index=frame_index_offset + len(gate_packet.frames),
-            now_ts=gate_packet.timestamp,
+            # GatePacket / IdentityPacket 用毫秒，身份引擎与 time.time() 和 *_sec 配置用秒。
+            now_ts=gate_packet.timestamp / 1000.0,
             face_detections=face_dets,
         )
     else:

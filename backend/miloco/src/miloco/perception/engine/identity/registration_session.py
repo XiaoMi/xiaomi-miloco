@@ -29,6 +29,7 @@ from miloco.perception.engine.identity.extractor import ScoredCandidate
 from miloco.perception.engine.identity.library import (
     BodySample,
     IdentityLibrary,
+    capture_time_seconds,
 )
 from miloco.perception.engine.identity.registration_filter import (
     SelectionResult,
@@ -344,19 +345,19 @@ class RegistrationSessionManager:
                 rsid = meta.get("register_session_id")
                 if not rsid:
                     continue
+                captured_at = capture_time_seconds(meta.get("captured_at", 0.0))
                 bucket = per_session.setdefault(rsid, {
                     "register_session_id": rsid,
                     "member_id": pid,
                     "member_name": name,
-                    "created_at": meta.get("captured_at", 0.0),
+                    "created_at": captured_at,
                     "written_count": 0,
                     "source": meta.get("source"),
                     "cluster_id": meta.get("cluster_id"),
                 })
                 bucket["written_count"] += 1
                 # created_at 取 session 内最早一张的时间
-                if meta.get("captured_at", 0.0) < bucket["created_at"]:
-                    bucket["created_at"] = meta["captured_at"]
+                bucket["created_at"] = min(bucket["created_at"], captured_at)
 
         sessions = sorted(
             per_session.values(),

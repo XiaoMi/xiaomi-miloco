@@ -332,11 +332,10 @@ class IdentityEngine:
         self._period_sec: float = period_sec
         self._frames_per_window: float = _frames_per_window_of(engine_fps, period_sec)
 
-        # tier_c 写库冷却(秒) = mult × 写库门 × 快重审间隔(秒) = 2 × 6 × 10 = 120s; 在此按 engine_fps
-        # 换算成 frame_index 帧数计冷却(用 frame_index 而非墙钟 now_ts: 确定性、按窗口走, now_ts
-        # 是毫秒帧时间戳跟秒阈值比会错位)。秒标定、改 fps 墙钟时长不漂移。写一张后置
-        # state.tier_c_cooldown_until_frame = 当前窗帧 + 本值, 冷却期内只验身份、不晋升
-        # (process 冻结 write_eligible)。
+        # Tier C 写库冷却时长 = 倍数 × 写库所需次数 × 快重审间隔，默认 2 × 6 × 10 = 120 秒。
+        # now_ts 是以秒为单位的窗口时间戳。冷却随窗口调度推进，因此按 engine_fps 将时长
+        # 换算成帧数，写入后用当前 frame_index 加上冷却帧数得到 tier_c_cooldown_until_frame。
+        # 冷却期内只验证身份，暂停累计写库资格。
         _stab = config.stability
         _cooldown_sec = (
             _stab.tier_c_cooldown_mult
@@ -485,7 +484,7 @@ class IdentityEngine:
             tracking_results: ``SortTracker.get_tracking_results()`` 的输出
             latest_frame:     窗口最后一帧 BGR 图（用于 crop body）
             frame_index:      累计帧序号（重审周期判定用）
-            now_ts:           当前时间戳；None 时 fallback 到 ``time.time()``
+            now_ts:           当前时间戳（秒）；None 时 fallback 到 ``time.time()``
             face_detections:  本窗口最新一帧的 FACE 类检测列表（来自
                               ``tracking_service.tracker.last_detections``,
                               filter class_id == CLASS_FACE)。给 unknown crop
@@ -556,6 +555,7 @@ class IdentityEngine:
                     self._latest_bbox.get(tid),
                     self.config.no_person.motion_clear_displacement_ratio,
                     self.config.no_person.motion_clear_min_abs_px,
+                    now_ts=now_ts,
                 )
 
             # SortTracker 给出该 track，本帧首次见 → promote 到 pending
@@ -1343,7 +1343,8 @@ class IdentityEngine:
                 return
             # 走到这里 = 本窗结果非 no_person（omni 判到人 / unknown，或"漏报 / 失败"的合成非答复）。
             if state.no_person_vote_count:
-                # no_person 连续性中断，清累计票
+                # no_person 必须连续命中。落定前没有锚框，漏答期间轨迹可能已换人，
+                # 保留前一票会让下一次误判直接抑制真人。
                 state.no_person_vote_count = 0
             if self.config.no_person.enabled and state.status == "no_person":
                 if not result.omni_answered:
@@ -1390,6 +1391,7 @@ class IdentityEngine:
                     is_dup_id=result.dup_id,
                     # 看到脸却判 None = 对当前身份的否定(走矛盾分支可翻转); 没看到脸 = 背对弃权。
                     face_visible=result.face_visible,
+                    now_ts=now_ts,
                 )
                 if fell_back:
                     logger.info("track_id=%d 重审退回 pending（committed=%s）",
@@ -1414,9 +1416,15 @@ class IdentityEngine:
                             result.track_id, state.committed_person_id, exc_info=True,
                         )
             else:
-                committed = update_evidence(
-                    state, effective_person_id, result.confidence, self.config.stability,
-                )
+                if result.omni_answered:
+                    committed = update_evidence(
+                        state, effective_person_id, result.confidence, self.config.stability,
+                        now_ts=now_ts,
+                    )
+                else:
+                    # 漏答/调用失败不投 unknown 票，也不覆盖已有候选。仍计入下方的旧名黏滞上限。
+                    state.inflight = False
+                    committed = False
                 # 翻转黏滞计数: 退回后每次重审回流(未 commit 且仍 pending+reverted)+1;
                 # 黏满 flip_sticky_max_recheck 仍未定 → 放手, 交还正常状态机(此后正常超时/
                 # 累积, 显示回落 pending), 挡 omni 乱跳时旧名长期挂错人(ID-switch)。
