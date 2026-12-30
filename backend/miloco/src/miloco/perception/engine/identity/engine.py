@@ -332,11 +332,10 @@ class IdentityEngine:
         self._period_sec: float = period_sec
         self._frames_per_window: float = _frames_per_window_of(engine_fps, period_sec)
 
-        # tier_c 写库冷却(秒) = mult × 写库门 × 快重审间隔(秒) = 2 × 6 × 10 = 120s; 在此按 engine_fps
-        # 换算成 frame_index 帧数计冷却(用 frame_index 而非墙钟 now_ts: 确定性、按窗口走, now_ts
-        # 是毫秒帧时间戳跟秒阈值比会错位)。秒标定、改 fps 墙钟时长不漂移。写一张后置
-        # state.tier_c_cooldown_until_frame = 当前窗帧 + 本值, 冷却期内只验身份、不晋升
-        # (process 冻结 write_eligible)。
+        # Tier C 写库冷却时长 = 倍数 × 写库所需次数 × 快重审间隔，默认 2 × 6 × 10 = 120 秒。
+        # now_ts 是以秒为单位的窗口时间戳。冷却随窗口调度推进，因此按 engine_fps 将时长
+        # 换算成帧数，写入后用当前 frame_index 加上冷却帧数得到 tier_c_cooldown_until_frame。
+        # 冷却期内只验证身份，暂停累计写库资格。
         _stab = config.stability
         _cooldown_sec = (
             _stab.tier_c_cooldown_mult
