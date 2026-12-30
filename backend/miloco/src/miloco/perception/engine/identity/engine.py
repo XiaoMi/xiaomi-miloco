@@ -485,7 +485,7 @@ class IdentityEngine:
             tracking_results: ``SortTracker.get_tracking_results()`` 的输出
             latest_frame:     窗口最后一帧 BGR 图（用于 crop body）
             frame_index:      累计帧序号（重审周期判定用）
-            now_ts:           当前时间戳；None 时 fallback 到 ``time.time()``
+            now_ts:           当前时间戳（秒）；None 时 fallback 到 ``time.time()``
             face_detections:  本窗口最新一帧的 FACE 类检测列表（来自
                               ``tracking_service.tracker.last_detections``,
                               filter class_id == CLASS_FACE)。给 unknown crop
@@ -1414,9 +1414,14 @@ class IdentityEngine:
                             result.track_id, state.committed_person_id, exc_info=True,
                         )
             else:
-                committed = update_evidence(
-                    state, effective_person_id, result.confidence, self.config.stability,
-                )
+                if result.omni_answered:
+                    committed = update_evidence(
+                        state, effective_person_id, result.confidence, self.config.stability,
+                    )
+                else:
+                    # 漏答/调用失败不投 unknown 票，也不覆盖已有候选。仍计入下方的旧名黏滞上限。
+                    state.inflight = False
+                    committed = False
                 # 翻转黏滞计数: 退回后每次重审回流(未 commit 且仍 pending+reverted)+1;
                 # 黏满 flip_sticky_max_recheck 仍未定 → 放手, 交还正常状态机(此后正常超时/
                 # 累积, 显示回落 pending), 挡 omni 乱跳时旧名长期挂错人(ID-switch)。

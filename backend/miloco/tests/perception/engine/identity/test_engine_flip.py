@@ -78,9 +78,39 @@ class TestFlipOutcomes:
         assert st.reverted_from_confirmed is False     # commit 清翻转态(非放手)
 
     @pytest.mark.asyncio
+    async def test_missing_recheck_preserves_confirmed_member(self, lib):
+        engine = _make_engine(lib)
+        st = TrackIdentityState(
+            track_id=7, status="confirmed", committed_person_id="A",
+            inflight=True, write_eligible_count=2,
+        )
+        engine._states[7] = st
+        await engine._make_on_result(now_ts=100.0)(OmniIdentityResult(
+            track_id=7, person_id=None, confidence=0.0, omni_answered=False,
+        ))
+        assert not st.inflight and st.write_eligible_count == 0
+        assert st.status == "confirmed" and st.committed_person_id == "A"
+
+    @pytest.mark.asyncio
+    async def test_missing_rechecks_release_old_name_without_unknown_votes(self, lib):
+        engine = _make_engine(lib)
+        st = self._reverted_state(7, candidate=None, best_conf=0.1)
+        engine._states[7] = st
+        on_result = engine._make_on_result(now_ts=100.0)
+        for _ in range(engine.config.stability.flip_sticky_max_recheck):
+            st.inflight = True
+            await on_result(OmniIdentityResult(
+                track_id=7, person_id=None, confidence=0.0, omni_answered=False,
+            ))
+            assert not st.inflight
+        assert not st.reverted_from_confirmed
+        assert st.status == "pending"
+        assert st.stability_count == 1
+
+    @pytest.mark.asyncio
     async def test_jitter_releases_after_max_recheck(self, lib):
         """omni 乱跳(候选每窗切换, stability 卡在 1, 永不达门): 黏满 flip_sticky_max_recheck=2
-        窗 → 放手, 交还正常状态机(不无限黏旧名, 防 ID-switch)。也覆盖 omni 持续漏报合成 None 的情形。"""
+        窗 → 放手, 交还正常状态机(不无限黏旧名, 防 ID-switch)。"""
         engine = _make_engine(lib)
         st = self._reverted_state(7, candidate="B")
         engine._states[7] = st

@@ -283,6 +283,11 @@ class _PersonCompositeCache:
 # =============================================================================
 
 
+def capture_time_seconds(captured_at: float) -> float:
+    """旧版身份引擎传入毫秒 epoch，兼容秒时间戳和媒体内相对秒数。"""
+    return captured_at / 1000.0 if captured_at > 1e11 else captured_at
+
+
 def _sanitize_cam_did(cam_did: str) -> str:
     """把 cam_did(米家 device_id)转成合法子目录名。posix 下数字 / lumi.xxx 基本合法,
     仅替换路径分隔 / 盘符 / 通配等非法字符与空白;空串兜底 ``_unknown``。"""
@@ -1972,7 +1977,8 @@ class IdentityLibrary:
         if len(parts) >= 2 and parts[-1].isdigit():
             v = int(parts[-1])
             if v > 1_000_000_000_000:  # 足够大才是 ms epoch, 排除 tier_a 序号
-                return v / 1000.0
+                # 旧版 captured_at 已是毫秒，写文件名时仍乘了 1000。
+                return capture_time_seconds(v / 1000.0)
         try:
             return npy_path.stat().st_mtime
         except OSError:
@@ -2089,10 +2095,7 @@ class IdentityLibrary:
 
         文件位置：``image_path.with_suffix(".json")``——例如 ``body_001.jpg`` 旁是 ``body_001.json``。
         """
-        # captured_at 单位不一(tier_c 走 engine now_ts=毫秒, tier_a 走 time.time()=秒): 算可读
-        # iso 时把毫秒(>1e11, 约公元 5138 年才到该秒数)折成秒, 否则 gmtime 把毫秒当秒、年份炸飞。
-        # 只修可读 iso; captured_at 原值不动(文件名等下游按原值算)。
-        _cap_s = captured_at / 1000.0 if captured_at > 1e11 else captured_at
+        _cap_s = capture_time_seconds(captured_at)
         meta = {
             "tier": tier,
             "kind": kind,                 # "body" | "face"
