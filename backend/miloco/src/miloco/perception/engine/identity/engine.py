@@ -556,6 +556,7 @@ class IdentityEngine:
                     self._latest_bbox.get(tid),
                     self.config.no_person.motion_clear_displacement_ratio,
                     self.config.no_person.motion_clear_min_abs_px,
+                    now_ts=now_ts,
                 )
 
             # SortTracker 给出该 track，本帧首次见 → promote 到 pending
@@ -1343,7 +1344,8 @@ class IdentityEngine:
                 return
             # 走到这里 = 本窗结果非 no_person（omni 判到人 / unknown，或"漏报 / 失败"的合成非答复）。
             if state.no_person_vote_count:
-                # no_person 连续性中断，清累计票
+                # no_person 必须连续命中。落定前没有锚框，漏答期间轨迹可能已换人，
+                # 保留前一票会让下一次误判直接抑制真人。
                 state.no_person_vote_count = 0
             if self.config.no_person.enabled and state.status == "no_person":
                 if not result.omni_answered:
@@ -1390,6 +1392,7 @@ class IdentityEngine:
                     is_dup_id=result.dup_id,
                     # 看到脸却判 None = 对当前身份的否定(走矛盾分支可翻转); 没看到脸 = 背对弃权。
                     face_visible=result.face_visible,
+                    now_ts=now_ts,
                 )
                 if fell_back:
                     logger.info("track_id=%d 重审退回 pending（committed=%s）",
@@ -1417,6 +1420,7 @@ class IdentityEngine:
                 if result.omni_answered:
                     committed = update_evidence(
                         state, effective_person_id, result.confidence, self.config.stability,
+                        now_ts=now_ts,
                     )
                 else:
                     # 漏答/调用失败不投 unknown 票，也不覆盖已有候选。仍计入下方的旧名黏滞上限。

@@ -277,7 +277,7 @@ class CropEntry:
     cam_id: str
     track_id: int
     frame_index: int
-    captured_at: float
+    captured_at: float  # Unix 时间戳,单位秒,保留小数
     body_crop: NDArray[np.uint8]
     face_crop: NDArray[np.uint8] | None
     sharpness: float
@@ -1802,7 +1802,9 @@ class TierUPool:
     # v2 (2026-05-21): entry.cam_id 由 scope_label 改成米家 device_id。格式没变,
     # 字段语义变 → 必须 bump,让 load_from 直接拒掉旧快照,避免离线 fetch
     # 静默错位。
-    _SNAPSHOT_VERSION = 2
+    # v3: crop.captured_at 统一为 Unix 秒。v2 的线上快照可能写入毫秒,
+    # 按秒读取会让离线 fetch 的 earliest_ts / latest_ts 错位。
+    _SNAPSHOT_VERSION = 3
 
     @_synchronized
     def dump_to(self, path: str) -> dict:
@@ -1912,18 +1914,10 @@ class TierUPool:
         ``config`` 给 None → 用快照里的 config 字典构造一个新 TierUConfig;离线调
         参时显式传入新 config 即可(老快照 + 新阈值的对比实验)。
 
-        **快照版本**: 当前 ``_SNAPSHOT_VERSION = 2``。manifest.version 与之不符直接
-        ``ValueError``,不做"软兼容"——v1 → v2 是 ``entry.cam_id`` 命名空间从
-        scope_label (``<room>-dev<idx>``) 切到米家 device_id(纯数字),格式没变但
-        字段语义变,放任旧快照 load 进来会埋两类坑:
-
-          - **接 reid_provider 拿不到 emb** —— v2 ``_deep_sort_trackers`` 用 device_id
-            作 key,跟 v1 快照里的 scope_label cam_id 不匹配,``get_embedding`` 返 None
-          - **跟线上 fetch 不能混用** —— 离线 load 的 pool 与线上 PerceptionEngine 管的
-            pool 是两份独立内存,命名空间也不同,别走线上的 push_crop / fetch 路径
-
-        v1 快照真需要离线分析时,显式手改 manifest.json 里 ``"version": 1 → 2`` +
-        把 entries[*].cam_id 重写到 device_id 再 load(没工具脚本,自己 grep 改)。
+        **快照版本**: 只接受当前版本,其他版本直接抛 ``ValueError``。
+        v3 的 L1 / L2 裁剪图 ``captured_at`` 统一以 Unix 秒记录,可含小数。
+        v2 可能写入毫秒,v1 还用 scope_label 作 ``entry.cam_id``,与米家 device_id
+        不匹配。旧快照需用对应版本离线分析,不能只修改 manifest.version。
 
         版本闸管的是**字段语义变化**。纯粹的死字段删除不走它:快照 config 里认不出来的
         键直接丢掉并告警,因为那种字段本就不影响任何判定,为它把存量快照全部作废不划算。

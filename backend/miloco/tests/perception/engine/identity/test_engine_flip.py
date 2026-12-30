@@ -37,6 +37,35 @@ def _make_engine(lib: IdentityLibrary) -> IdentityEngine:
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prior", ["no_person", "unknown", "confirmed"])
+async def test_pending_restart_uses_window_time(lib, prior):
+    """框移动、出现成员候选、重审矛盾三条路径都从当前窗口起算 60 秒。"""
+    engine = _make_engine(lib)
+    st = TrackIdentityState(track_id=7, status=prior)
+    engine._states[7] = st
+    if prior == "no_person":
+        st.no_person_anchor_bbox = (0, 0, 50, 100)
+    elif prior == "confirmed":
+        st.committed_person_id = "A"
+        st.consecutive_recheck_unmatched = engine.config.stability.hysteresis_unmatched_count - 1
+
+    start = 1_700_000_000.25  # 回放窗口，故意与本机墙钟不同
+    tracks = [{"id": 7, "xyxy": (200, 0, 250, 100)}]
+    await engine.process(tracks, None, frame_index=1000, now_ts=start)
+    await engine.deliver_fused_response([{"track_id": 7, "person_id": "B", "confidence": 0.75}])
+    assert st.status == "pending"
+    assert st.pending_started_ts == start
+
+    # 连续缺答使翻转路径释放旧名，但不能重置等待起点。
+    for elapsed in (8, 16, 59.999):
+        await engine.process(tracks, None, frame_index=1000 + int(elapsed), now_ts=start + elapsed)
+        assert st.status == "pending"
+        await engine.deliver_fused_failure("timeout")
+    await engine.process(tracks, None, frame_index=1060, now_ts=start + 60)
+    assert st.status == "unknown"
+
+
 class TestFlipOutcomes:
     """设计 §7 三种翻转结局(均从"退回 pending 预存第 1 票"的真实态起):
     成员高置信→黏 1 窗 commit B; 陌生人→黏 2 窗 commit unknown; omni 乱跳→黏满 2 窗放手。

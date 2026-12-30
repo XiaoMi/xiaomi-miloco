@@ -115,3 +115,26 @@ async def test_explicit_unknown_still_counts(identity_windows):
         await dispatcher.deliver_response([{"track_id": 1, "person_id": None, "confidence": 0.1}])
         assert state.stability_count == i + 1
     assert state.status == "unknown"
+
+
+@pytest.mark.parametrize("gap", ["missing", "timeout"])
+async def test_no_person_requires_consecutive_answers(identity_windows, gap):
+    process, dispatcher = identity_windows
+    no_person = [{"track_id": 1, "no_person": True}]
+    state = await process(0)
+    await dispatcher.deliver_response(no_person)
+    assert state.no_person_vote_count == 1
+
+    await process(8_000)
+    if gap == "missing":
+        await dispatcher.deliver_response([])
+    else:
+        await dispatcher.deliver_failure("timeout")
+    assert state.no_person_vote_count == 0
+
+    await process(16_000)
+    await dispatcher.deliver_response(no_person)
+    assert state.status == "pending"
+    await process(24_000)
+    await dispatcher.deliver_response(no_person)
+    assert state.status == "no_person"

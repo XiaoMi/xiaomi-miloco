@@ -1139,19 +1139,41 @@ class TestDumpAndLoad:
             "被丢掉的字段必须出现在告警里，否则排障的人不知道快照与代码差在哪"
         )
 
-    def test_load_version_mismatch_raises(self, tmp_path):
-        """快照 version 不匹配 → raise ValueError,防止跨版本悄悄加载错乱"""
+    def test_v3_round_trip_preserves_epoch_seconds(self, tmp_path):
+        """v3 的 captured_at 从落盘到还原都保留 Unix 秒的小数部分。"""
         import json
+
+        captured_at = 1_700_000_000.123
         pool = TierUPool(config=TierUConfig(l1_capacity=2))
-        pool.push_crop(_make_crop("cam-a", 1, 0, 1.0))
+        pool.push_crop(_make_crop("cam-a", 1, 0, captured_at))
         target = str(tmp_path / "snap")
         pool.dump_to(target)
-        # 篡改 version
+
+        manifest = json.loads((tmp_path / "snap" / "manifest.json").read_text())
+        assert manifest["version"] == 3
+        assert manifest["entries"][0]["crops_l1"][0]["captured_at"] == captured_at
+        restored = TierUPool.load_from(target)
+        assert restored._entries[("cam-a", 1)].crops_l1[0].captured_at == captured_at
+
+    @pytest.mark.parametrize(("version", "captured_at"), [
+        (2, 1_700_000_000_123),
+        (2, 1_700_000_000.123),
+        (999, 1_700_000_000.123),
+    ])
+    def test_load_version_mismatch_raises(self, tmp_path, version, captured_at):
+        """按版本拒绝 v2 和未知版本,即使时间戳看起来像秒也不例外。"""
+        import json
+
+        pool = TierUPool(config=TierUConfig(l1_capacity=2))
+        pool.push_crop(_make_crop("cam-a", 1, 0, 1_700_000_000.123))
+        target = str(tmp_path / "snap")
+        pool.dump_to(target)
         manifest_path = tmp_path / "snap" / "manifest.json"
         manifest = json.loads(manifest_path.read_text())
-        manifest["version"] = 999
+        manifest["version"] = version
+        manifest["entries"][0]["crops_l1"][0]["captured_at"] = captured_at
         manifest_path.write_text(json.dumps(manifest))
-        with pytest.raises(ValueError, match="version mismatch"):
+        with pytest.raises(ValueError, match=rf"version mismatch: got {version},"):
             TierUPool.load_from(target)
 
     def test_v1_snapshot_rejected(self, tmp_path):
@@ -1190,8 +1212,7 @@ class TestDumpAndLoad:
         }
         (target / "manifest.json").write_text(json.dumps(manifest))
         np.savez_compressed(target / "arrays.npz")  # 空 arrays, load 走到 version 检查就 raise
-        # match 只验证"看到了 v1 输入",不绑定当前 _SNAPSHOT_VERSION 字面值——
-        # 未来 v2→v3 bump 时这条不用跟着改
+        # match 只验证"看到了 v1 输入",不绑定当前 _SNAPSHOT_VERSION 字面值
         with pytest.raises(ValueError, match=r"got 1"):
             TierUPool.load_from(str(target))
 
