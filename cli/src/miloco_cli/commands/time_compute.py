@@ -28,7 +28,7 @@ LLM 只负责"识别 user 表达对应哪种 anchor"，本工具负责"按 ancho
 import json
 import re
 import sys
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import click
@@ -131,10 +131,10 @@ def _day_mon1(dt: datetime) -> int:
 
 
 def _compute_add(now: datetime, amount: int | float, unit: str) -> dict[str, Any]:
-    if unit == "minutes":
-        return _datetime_to_ok(now + timedelta(minutes=amount))
-    if unit == "hours":
-        return _datetime_to_ok(now + timedelta(hours=amount))
+    if unit in ("minutes", "hours"):
+        # 分钟和小时表示经过的实际时长；在 UTC 下计算以避免夏令时切换造成偏差。
+        delta = timedelta(minutes=amount) if unit == "minutes" else timedelta(hours=amount)
+        return _datetime_to_ok(now.astimezone(timezone.utc) + delta)
     if unit == "days":
         return _datetime_to_ok(now + timedelta(days=amount))
     if unit == "weeks":
