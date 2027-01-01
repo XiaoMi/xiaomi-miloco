@@ -11,7 +11,9 @@
  * 保存写 config.json,感知下个推理周期热生效(免重启);api_key 打码、留空=沿用原 key。
  */
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { placePopover } from "@/lib/popoverPlace";
 import { useTranslation } from "react-i18next";
 import {
   OMNI_CONFIG_STALE_EVENT,
@@ -125,10 +127,12 @@ function ComboBox({
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
+  const menuRef = useRef<HTMLUListElement>(null);
   useEffect(() => {
     if (!open) return;
     const h = (e: MouseEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
+      const target = e.target as Node;
+      if (!ref.current?.contains(target) && !menuRef.current?.contains(target)) setOpen(false);
     };
     document.addEventListener("mousedown", h);
     return () => document.removeEventListener("mousedown", h);
@@ -137,8 +141,38 @@ function ComboBox({
   useEffect(() => setQuery(""), [options]);
   const q = query.trim().toLowerCase();
   const list = !q ? options : options.filter((o) => o.toLowerCase().includes(q));
+  useLayoutEffect(() => {
+    const anchor = ref.current;
+    const menu = menuRef.current;
+    if (!open || !anchor || !menu) return;
+    const position = (event?: Event) => {
+      if (event?.target === menu) return;
+      const rect = anchor.getBoundingClientRect();
+      const width = document.documentElement.clientWidth;
+      const height = window.innerHeight;
+      if (rect.bottom <= 0 || rect.top >= height) {
+        setOpen(false);
+        return;
+      }
+      // Bound the list before placement so short viewports keep the input visible.
+      const room = Math.max(rect.top, height - rect.bottom) - 12;
+      menu.style.width = Math.min(rect.width, width - 16) + "px";
+      menu.style.maxHeight = Math.max(0, Math.min(240, room)) + "px";
+      const point = placePopover(rect, menu.getBoundingClientRect(), { width, height },
+        { gap: 4, edge: 8, align: "left" });
+      menu.style.left = point.left + "px";
+      menu.style.top = point.top + "px";
+    };
+    position();
+    window.addEventListener("resize", position);
+    window.addEventListener("scroll", position, true);
+    return () => {
+      window.removeEventListener("resize", position);
+      window.removeEventListener("scroll", position, true);
+    };
+  }, [open, options, query]);
   return (
-    <div className="relative" ref={ref}>
+    <div className="relative" ref={ref} onKeyDown={(e) => { if (e.key === "Escape") setOpen(false); }}>
       <input
         value={value}
         onChange={(e) => {
@@ -162,8 +196,8 @@ function ComboBox({
           <IconChevronDown width={16} height={16} />
         </button>
       )}
-      {open && list.length > 0 && (
-        <ul aria-label={ariaLabel} className="mt-1 max-h-60 overflow-y-scroll overscroll-contain rounded-lg bg-bg-secondary border border-border shadow-md py-1">
+      {open && list.length > 0 && createPortal(
+        <ul ref={menuRef} aria-label={ariaLabel} className="fixed z-50 overflow-y-auto overscroll-contain rounded-lg bg-bg-secondary border border-border shadow-md py-1">
           {list.map((o) => {
             const info = Object.prototype.hasOwnProperty.call(details, o) ? details[o] : undefined;
             const price = info?.input != null && info.output != null
@@ -190,7 +224,8 @@ function ComboBox({
               </li>
             );
           })}
-        </ul>
+        </ul>,
+        document.body,
       )}
     </div>
   );
