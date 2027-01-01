@@ -75,7 +75,7 @@
     "tokenPrice": "每百万文本 Token 参考价 · 输入 USD {{input}} / 输出 USD {{output}}",
     "priceUnknown": "价格未提供",
     "incompatibleApi": "不支持当前聊天接口 · ",
-    "mediaOnly": "仅看支持图像识别并返回文字的模型",
+    "mediaOnly": "仅看识图模型",
     "modelsCount": "共 {{n}} 个可选，可搜索或直接输入",
     "modelsHint": "填好 Base URL 和 API Key 后自动拉取,也可直接输入模型 id",
     "saving": "保存中…",

@@ -75,7 +75,7 @@
     "tokenPrice": "Base USD per 1M text tokens · In {{input}} / Out {{output}}",
     "priceUnknown": "Price unavailable",
     "incompatibleApi": "Incompatible chat API · ",
-    "mediaOnly": "Image input with text output only",
+    "mediaOnly": "Vision only",
     "modelsCount": "{{n}} available. Search or type a model ID.",
     "modelsHint": "Auto-fetched after filling Base URL and API Key, or type a model id directly",
     "saving": "Saving…",

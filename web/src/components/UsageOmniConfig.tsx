@@ -11,7 +11,7 @@
  * 保存写 config.json,感知下个推理周期热生效(免重启);api_key 打码、留空=沿用原 key。
  */
 
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { placePopover } from "@/lib/popoverPlace";
 import { useTranslation } from "react-i18next";
@@ -26,7 +26,7 @@ import {
   testOmniConfig,
 } from "@/api";
 import type { OmniConfigState, OmniProfile, OmniTestResult } from "@/lib/types";
-import { IconX, IconEye, IconEyeOff, IconChevronDown, IconChevronUp } from "@/lib/icons";
+import { IconX, IconEye, IconEyeOff, IconChevronDown, IconChevronUp, IconRefresh } from "@/lib/icons";
 import { toast } from "./Toast";
 
 const INPUT_CLS =
@@ -110,6 +110,7 @@ function Field({
 type ModelDetails = NonNullable<Awaited<ReturnType<typeof listOmniModels>>["model_details"]>;
 
 function ComboBox({
+  inputId,
   details,
   value,
   onChange,
@@ -119,6 +120,7 @@ function ComboBox({
 }: {
   value: string;
   onChange: (v: string) => void;
+  inputId: string;
   options: string[];
   details: ModelDetails;
   placeholder?: string;
@@ -174,6 +176,7 @@ function ComboBox({
   return (
     <div className="relative" ref={ref} onKeyDown={(e) => { if (e.key === "Escape") setOpen(false); }}>
       <input
+        id={inputId}
         value={value}
         onChange={(e) => {
           setQuery(e.target.value);
@@ -247,6 +250,7 @@ export function UsageOmniConfig() {
   const [allModels, setModels] = useState<string[]>([]);
   const [mediaModels, setMediaModels] = useState<string[]>();
   const [details, setDetails] = useState<ModelDetails>({});
+  const modelInputId = useId();
   const [mediaOnly, setMediaOnly] = useState(false);
   const models = mediaOnly && mediaModels ? mediaModels : allModels;
   const modelRequest = useRef(0);
@@ -807,22 +811,52 @@ export function UsageOmniConfig() {
                       </span>
                     ) : null}
                   </Field>
-                  <Field label={t("usage.modelLabel")}>
-                    <ComboBox
-                      value={model}
-                      onChange={(v) => {
-                        setModel(v);
-                        setTestResult(null);
-                      }}
-                      options={models}
-                      details={details}
-                      placeholder={
-                        modelsLoading
-                          ? t("usage.modelComboPlaceholderLoading")
-                          : t("usage.modelComboPlaceholder")
-                      }
-                      ariaLabel={t("usage.modelLabel")}
-                    />
+                  <div className="min-w-0">
+                    <div className="mb-1 flex flex-wrap items-center justify-between gap-x-2 text-caption text-text-secondary">
+                      <label htmlFor={modelInputId}>{t("usage.modelLabel")}</label>
+                      {mediaModels && (
+                        <label className="inline-flex cursor-pointer items-center gap-1.5">
+                          <input
+                            type="checkbox"
+                            checked={mediaOnly}
+                            onChange={(e) => setMediaOnly(e.target.checked)}
+                          />
+                          {t("usage.mediaOnly")}
+                          <span className="num text-text-tertiary">{mediaModels.length}/{allModels.length}</span>
+                        </label>
+                      )}
+                    </div>
+                    <div className="flex items-stretch gap-2">
+                      <div className="min-w-0 flex-1">
+                        <ComboBox
+                          inputId={modelInputId}
+                          value={model}
+                          onChange={(v) => {
+                            setModel(v);
+                            setTestResult(null);
+                          }}
+                          options={models}
+                          details={details}
+                          placeholder={
+                            modelsLoading
+                              ? t("usage.modelComboPlaceholderLoading")
+                              : t("usage.modelComboPlaceholder")
+                          }
+                          ariaLabel={t("usage.modelLabel")}
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        title={t("usage.refreshModels")}
+                        aria-label={t("usage.refreshModels")}
+                        disabled={!baseUrl.trim() || modelsLoading}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => void fetchModels(baseUrl, apiKey, editing)}
+                        className="inline-flex w-9 shrink-0 items-center justify-center rounded-lg border border-border text-text-secondary hover:bg-bg-primary disabled:opacity-50"
+                      >
+                        <IconRefresh width={16} height={16} className={modelsLoading ? "animate-spin" : ""} />
+                      </button>
+                    </div>
                     <span
                       className={`text-caption mt-1 block ${
                         modelErrHere ? "text-error" : "text-text-tertiary"
@@ -838,30 +872,10 @@ export function UsageOmniConfig() {
                               ? t("usage.modelsCount", { n: models.length })
                               : t("usage.modelsHint")}
                     </span>
-                  </Field>
-                  <div className="md:col-span-2 flex flex-wrap items-center gap-3 text-caption">
-                    <button
-                      type="button"
-                      disabled={!baseUrl.trim() || modelsLoading}
-                      onMouseDown={(e) => e.preventDefault()}
-                      onClick={() => void fetchModels(baseUrl, apiKey, editing)}
-                      className="px-3 py-1.5 rounded-lg border border-border disabled:opacity-50"
-                    >
-                      {t("usage.refreshModels")}
-                    </button>
-                    {allModels.length > 0 && !mediaModels && t("usage.noImageInfo")}
+                    {allModels.length > 0 && !mediaModels && (
+                      <span className="text-caption mt-1 block text-text-tertiary">{t("usage.noImageInfo")}</span>
+                    )}
                   </div>
-                  {mediaModels && (
-                    <label className="md:col-span-2 flex items-center gap-2 text-caption">
-                      <input
-                        type="checkbox"
-                        checked={mediaOnly}
-                        aria-label={t("usage.mediaOnly")}
-                        onChange={(e) => setMediaOnly(e.target.checked)}
-                      />
-                      {t("usage.mediaOnly")} ({mediaModels.length}/{allModels.length})
-                    </label>
-                  )}
                   <div className="md:col-span-2 pt-1 flex items-center gap-3 flex-wrap">
                     <button
                       type="button"
