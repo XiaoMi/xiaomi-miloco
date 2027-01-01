@@ -105,7 +105,10 @@ function Field({
 }
 
 /** 通用组合框:可输入(自由文本)+ 尖括号展开面板点选。输入时按子串过滤;已选/空时点它看全部。 */
+type ModelDetails = NonNullable<Awaited<ReturnType<typeof listOmniModels>>["model_details"]>;
+
 function ComboBox({
+  details,
   value,
   onChange,
   options,
@@ -115,6 +118,7 @@ function ComboBox({
   value: string;
   onChange: (v: string) => void;
   options: string[];
+  details: ModelDetails;
   placeholder?: string;
   ariaLabel?: string;
 }) {
@@ -129,18 +133,20 @@ function ComboBox({
     document.addEventListener("mousedown", h);
     return () => document.removeEventListener("mousedown", h);
   }, [open]);
-  const q = value.trim().toLowerCase();
-  const exact = options.some((o) => o.toLowerCase() === q);
-  const list = !q || exact ? options : options.filter((o) => o.toLowerCase().includes(q));
+  const [query, setQuery] = useState("");
+  useEffect(() => setQuery(""), [options]);
+  const q = query.trim().toLowerCase();
+  const list = !q ? options : options.filter((o) => o.toLowerCase().includes(q));
   return (
     <div className="relative" ref={ref}>
       <input
         value={value}
         onChange={(e) => {
+          setQuery(e.target.value);
           onChange(e.target.value);
           setOpen(true);
         }}
-        onFocus={() => setOpen(true)}
+        onFocus={() => { setQuery(""); setOpen(true); }}
         placeholder={placeholder}
         className={INPUT_CLS + " pr-9"}
         autoComplete="off"
@@ -149,29 +155,41 @@ function ComboBox({
       {options.length > 0 && (
         <button
           type="button"
-          onClick={() => setOpen((o) => !o)}
-          className="absolute right-2 top-1/2 -translate-y-1/2 text-text-tertiary px-1 leading-none"
+          onClick={() => { setQuery(""); setOpen((o) => !!q || !o); }}
+          className="absolute right-2 top-2 text-text-tertiary px-1 leading-none"
           aria-label={t("usage.expandOptions")}
         >
           <IconChevronDown width={16} height={16} />
         </button>
       )}
       {open && list.length > 0 && (
-        <ul className="absolute left-0 right-0 mt-1 z-20 max-h-60 overflow-auto rounded-lg bg-bg-secondary border border-border shadow-md py-1">
-          {list.map((o) => (
-            <li key={o}>
-              <button
-                type="button"
-                onClick={() => {
-                  onChange(o);
-                  setOpen(false);
-                }}
-                className="w-full text-left px-3 py-2 text-caption text-text-primary hover:bg-bg-primary num"
-              >
-                {o}
-              </button>
-            </li>
-          ))}
+        <ul aria-label={ariaLabel} className="mt-1 max-h-60 overflow-y-scroll overscroll-contain rounded-lg bg-bg-secondary border border-border shadow-md py-1">
+          {list.map((o) => {
+            const info = Object.prototype.hasOwnProperty.call(details, o) ? details[o] : undefined;
+            const price = info?.input != null && info.output != null
+              ? t("usage.tokenPrice", { input: info.input, output: info.output })
+              : t("usage.priceUnknown");
+            return (
+              <li key={o}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onChange(o);
+                    setOpen(false);
+                  }}
+                  className="w-full text-left px-3 py-2 text-caption text-text-primary hover:bg-bg-primary num"
+                >
+                  <span className="block break-all">{o}</span>
+                  <span className="block text-text-secondary">
+                    {info?.incompatible && t("usage.incompatibleApi")}
+                    {info?.go && "Go · "}
+                    {info?.credits || price}
+                    {info?.catalog && " · models.dev"}
+                  </span>
+                </button>
+              </li>
+            );
+          })}
         </ul>
       )}
     </div>
@@ -193,6 +211,7 @@ export function UsageOmniConfig() {
   const [model, setModel] = useState("");
   const [allModels, setModels] = useState<string[]>([]);
   const [mediaModels, setMediaModels] = useState<string[]>();
+  const [details, setDetails] = useState<ModelDetails>({});
   const [mediaOnly, setMediaOnly] = useState(false);
   const models = mediaOnly && mediaModels ? mediaModels : allModels;
   const modelRequest = useRef(0);
@@ -200,6 +219,7 @@ export function UsageOmniConfig() {
   function resetModels() {
     modelRequest.current++;
     setModels([]);
+    setDetails({});
     setMediaModels(undefined);
     setMediaOnly(false);
     setModelsLoading(false);
@@ -278,6 +298,7 @@ export function UsageOmniConfig() {
   // label 非空时:编辑态下未填新 key 也能让后端用该档案存档 key 拉模型(否则需 key 的厂商
   // 会回 bad_key,一打开编辑就误报红错)。
   async function fetchModels(bu: string, key: string, label?: string | null) {
+    const keepFilter = mediaOnly;
     resetModels();
     if (!bu.trim()) return;
     const request = modelRequest.current;
@@ -291,6 +312,8 @@ export function UsageOmniConfig() {
       if (request !== modelRequest.current) return;
       if (res.ok) {
         setModels(res.models);
+        setMediaOnly(keepFilter && !!res.multimodal_models);
+        setDetails(res.model_details ?? {});
         setMediaModels(res.multimodal_models);
         if (!res.models.length) setModelsMsg(t("usage.modelsEmptyResult"));
       } else {
@@ -757,6 +780,7 @@ export function UsageOmniConfig() {
                         setTestResult(null);
                       }}
                       options={models}
+                      details={details}
                       placeholder={
                         modelsLoading
                           ? t("usage.modelComboPlaceholderLoading")
@@ -780,6 +804,18 @@ export function UsageOmniConfig() {
                               : t("usage.modelsHint")}
                     </span>
                   </Field>
+                  <div className="md:col-span-2 flex flex-wrap items-center gap-3 text-caption">
+                    <button
+                      type="button"
+                      disabled={!baseUrl.trim() || modelsLoading}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => void fetchModels(baseUrl, apiKey, editing)}
+                      className="px-3 py-1.5 rounded-lg border border-border disabled:opacity-50"
+                    >
+                      {t("usage.refreshModels")}
+                    </button>
+                    {allModels.length > 0 && !mediaModels && t("usage.noImageInfo")}
+                  </div>
                   {mediaModels && (
                     <label className="md:col-span-2 flex items-center gap-2 text-caption">
                       <input
