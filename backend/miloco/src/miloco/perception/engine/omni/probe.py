@@ -38,7 +38,26 @@ _VERTEX_HOST_SUFFIX = "-aiplatform.googleapis.com"
 _VERTEX_NATIVE_PATH_SEG = "publishers"
 
 
-def _parse_model_ids(payload: Any, *, prefer_native: bool) -> list[str]:
+def _supports_media_input(item: dict[str, Any]) -> bool | None:
+    """Only use explicit input capabilities. Model names and output formats are ambiguous."""
+    arch = item.get("architecture")
+    meta = item.get("_meta")
+    for source in (item, arch):
+        if not isinstance(source, dict):
+            continue
+        for field in ("input_modalities", "inputModalities"):
+            values = source.get(field)
+            if isinstance(values, list) and values and all(isinstance(v, str) for v in values):
+                return any(v.lower() in {"image", "audio", "video"} for v in values)
+    for source in (item, meta):
+        if isinstance(source, dict) and source.get("supportsImages") is True:
+            return True
+    return None
+
+
+def _parse_model_ids(
+    payload: Any, *, prefer_native: bool, media: dict[str, bool] | None = None
+) -> list[str]:
     """从模型列表响应里抽 model id,认识的几种形态都试。
 
     认识三种形态:Gemini 原生 ``{models:[{name}]}``、Vertex 的 ``{publisherModels:[{name}]}``
@@ -74,6 +93,10 @@ def _parse_model_ids(payload: Any, *, prefer_native: bool) -> list[str]:
             mid = norm(str(raw))
             if mid:
                 out.append(mid)
+                if media is not None:
+                    supported = _supports_media_input(m)
+                    if supported is not None:
+                        media[mid] = supported or media.get(mid, False)
         return out
 
     native = [
@@ -231,7 +254,14 @@ async def fetch_models(base_url: str, api_key: str) -> dict[str, Any]:
         # 解析与排序一起放进 try:响应体不是 JSON 时 r.json() 会抛,逃出去会让本接口 500。
         # 排序本身靠 _parse_model_ids「恒产非空字符串」的产出保证不抛,一并纳入只是防后续改动。
         try:
-            models = sorted(_parse_model_ids(r.json(), prefer_native=is_gemini))
+            media: dict[str, bool] = {}
+            models = sorted(_parse_model_ids(r.json(), prefer_native=is_gemini, media=media))
+            if media:
+                return {
+                    "ok": True,
+                    "models": models,
+                    "multimodal_models": sorted(mid for mid, ok in media.items() if ok),
+                }
         except Exception:  # noqa: BLE001
             models = []
         return {"ok": True, "models": models}

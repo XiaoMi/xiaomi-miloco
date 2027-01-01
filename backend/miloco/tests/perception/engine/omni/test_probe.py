@@ -828,3 +828,29 @@ async def test_probe_omni_keeps_get_auth_and_chat_runtime_headers(monkeypatch):
     assert len(sent) == 1
     assert sent[0]["headers"] == build_request_headers(get_adapter(model), base, "sk-x")
     assert sent[0]["headers"]["x-opencode-session"].startswith("ses_")
+
+
+async def test_fetch_models_filters_only_declared_media_inputs(monkeypatch):
+    items = [
+        {"id": "org/vision", "architecture": {"input_modalities": ["text", "image"]}},
+        {"id": "video", "inputModalities": ["video"]},
+        {"id": "audio", "input_modalities": ["audio"]},
+        {"id": "bridge", "_meta": {"supportsImages": True}},
+        {"id": "output", "input_modalities": ["text"], "output_modalities": ["image"]},
+        {"id": "vision-unknown", "architecture": None, "input_modalities": "image"},
+    ]
+    monkeypatch.setattr(
+        probe.httpx, "AsyncClient", _fake_async_client(resp=_FakeResp(200, {"data": items}))
+    )
+    result = await probe.fetch_models("https://ok/v1", "sk-x")
+    assert result["models"] == sorted(item["id"] for item in items)
+    assert result["multimodal_models"] == ["audio", "bridge", "org/vision", "video"]
+
+
+async def test_fetch_models_explicit_text_only(monkeypatch):
+    payload = {"models": [{"name": "models/chat", "inputModalities": ["text"]}]}
+    monkeypatch.setattr(
+        probe.httpx, "AsyncClient", _fake_async_client(resp=_FakeResp(200, payload))
+    )
+    result = await probe.fetch_models("https://generativelanguage.googleapis.com/v1", "k")
+    assert result == {"ok": True, "models": ["chat"], "multimodal_models": []}

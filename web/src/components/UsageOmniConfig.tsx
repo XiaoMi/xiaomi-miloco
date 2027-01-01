@@ -191,7 +191,22 @@ export function UsageOmniConfig() {
   const [apiKey, setApiKey] = useState("");
   const [showKey, setShowKey] = useState(false); // API Key 明文/密文切换(末端眼睛图标)
   const [model, setModel] = useState("");
-  const [models, setModels] = useState<string[]>([]);
+  const [allModels, setModels] = useState<string[]>([]);
+  const [mediaModels, setMediaModels] = useState<string[]>();
+  const [mediaOnly, setMediaOnly] = useState(false);
+  const models = mediaOnly && mediaModels ? mediaModels : allModels;
+  const modelRequest = useRef(0);
+
+  function resetModels() {
+    modelRequest.current++;
+    setModels([]);
+    setMediaModels(undefined);
+    setMediaOnly(false);
+    setModelsLoading(false);
+    setModelsMsg(null);
+    setModelsErr(false);
+    setModelsErrCode(null);
+  }
   const [modelsLoading, setModelsLoading] = useState(false);
   const [modelsMsg, setModelsMsg] = useState<string | null>(null);
   const [modelsErr, setModelsErr] = useState(false); // modelsMsg 是否为错误(决定红色突出)
@@ -243,10 +258,7 @@ export function UsageOmniConfig() {
     setApiKey("");
     setShowKey(false);
     setModel("");
-    setModels([]);
-    setModelsMsg(null);
-    setModelsErr(false);
-    setModelsErrCode(null);
+    resetModels();
     setTestResult(null);
   }
 
@@ -258,10 +270,7 @@ export function UsageOmniConfig() {
     setApiKey("");
     setShowKey(false);
     setModel(p.model);
-    setModels([]);
-    setModelsMsg(null);
-    setModelsErr(false);
-    setModelsErrCode(null);
+    resetModels();
     setTestResult(null);
     void fetchModels(p.base_url, "", p.label);
   }
@@ -269,19 +278,20 @@ export function UsageOmniConfig() {
   // label 非空时:编辑态下未填新 key 也能让后端用该档案存档 key 拉模型(否则需 key 的厂商
   // 会回 bad_key,一打开编辑就误报红错)。
   async function fetchModels(bu: string, key: string, label?: string | null) {
+    resetModels();
     if (!bu.trim()) return;
+    const request = modelRequest.current;
     setModelsLoading(true);
-    setModelsMsg(null);
-    setModelsErr(false);
-    setModelsErrCode(null);
     try {
       const res = await listOmniModels({
         base_url: bu.trim(),
         api_key: key.trim() || undefined,
         label: label || undefined,
       });
+      if (request !== modelRequest.current) return;
       if (res.ok) {
         setModels(res.models);
+        setMediaModels(res.multimodal_models);
         if (!res.models.length) setModelsMsg(t("usage.modelsEmptyResult"));
       } else {
         setModels([]);
@@ -292,12 +302,13 @@ export function UsageOmniConfig() {
         setModelsErrCode(isInfo ? null : (res.code ?? null));
       }
     } catch (e) {
+      if (request !== modelRequest.current) return;
       setModels([]);
       setModelsMsg(e instanceof Error ? e.message : t("usage.modelsFetchFailed"));
       setModelsErr(true);
       setModelsErrCode("unreachable"); // 网络/解析异常归为 Base URL 不可达
     } finally {
-      setModelsLoading(false);
+      if (request === modelRequest.current) setModelsLoading(false);
     }
   }
 
@@ -690,6 +701,7 @@ export function UsageOmniConfig() {
                       value={baseUrl}
                       onChange={(e) => {
                         setBaseUrl(e.target.value);
+                        resetModels();
                         setTestResult(null);
                       }}
                       onBlur={() => fetchModels(baseUrl, apiKey, editing)}
@@ -707,6 +719,7 @@ export function UsageOmniConfig() {
                         value={apiKey}
                         onChange={(e) => {
                           setApiKey(e.target.value);
+                          resetModels();
                           setTestResult(null);
                         }}
                         onBlur={() => fetchModels(baseUrl, apiKey, editing)}
@@ -762,11 +775,22 @@ export function UsageOmniConfig() {
                           ? `✗ ${modelsMsg}`
                           : !modelsErr && modelsMsg
                             ? modelsMsg
-                            : models.length
+                            : allModels.length
                               ? t("usage.modelsCount", { n: models.length })
                               : t("usage.modelsHint")}
                     </span>
                   </Field>
+                  {mediaModels && (
+                    <label className="md:col-span-2 flex items-center gap-2 text-caption">
+                      <input
+                        type="checkbox"
+                        checked={mediaOnly}
+                        aria-label={t("usage.mediaOnly")}
+                        onChange={(e) => setMediaOnly(e.target.checked)}
+                      />
+                      {t("usage.mediaOnly")} ({mediaModels.length}/{allModels.length})
+                    </label>
+                  )}
                   <div className="md:col-span-2 pt-1 flex items-center gap-3 flex-wrap">
                     <button
                       type="button"
