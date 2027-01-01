@@ -11,7 +11,9 @@
  * 保存写 config.json,感知下个推理周期热生效(免重启);api_key 打码、留空=沿用原 key。
  */
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { placePopover } from "@/lib/popoverPlace";
 import { useTranslation } from "react-i18next";
 import {
   OMNI_CONFIG_STALE_EVENT,
@@ -24,7 +26,7 @@ import {
   testOmniConfig,
 } from "@/api";
 import type { OmniConfigState, OmniProfile, OmniTestResult } from "@/lib/types";
-import { IconX, IconEye, IconEyeOff, IconChevronDown, IconChevronUp } from "@/lib/icons";
+import { IconX, IconEye, IconEyeOff, IconChevronDown, IconChevronUp, IconRefresh } from "@/lib/icons";
 import { toast } from "./Toast";
 
 const INPUT_CLS =
@@ -105,7 +107,11 @@ function Field({
 }
 
 /** 通用组合框:可输入(自由文本)+ 尖括号展开面板点选。输入时按子串过滤;已选/空时点它看全部。 */
+type ModelDetails = NonNullable<Awaited<ReturnType<typeof listOmniModels>>["model_details"]>;
+
 function ComboBox({
+  inputId,
+  details,
   value,
   onChange,
   options,
@@ -114,33 +120,70 @@ function ComboBox({
 }: {
   value: string;
   onChange: (v: string) => void;
+  inputId: string;
   options: string[];
+  details: ModelDetails;
   placeholder?: string;
   ariaLabel?: string;
 }) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
+  const menuRef = useRef<HTMLUListElement>(null);
   useEffect(() => {
     if (!open) return;
     const h = (e: MouseEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
+      const target = e.target as Node;
+      if (!ref.current?.contains(target) && !menuRef.current?.contains(target)) setOpen(false);
     };
     document.addEventListener("mousedown", h);
     return () => document.removeEventListener("mousedown", h);
   }, [open]);
-  const q = value.trim().toLowerCase();
-  const exact = options.some((o) => o.toLowerCase() === q);
-  const list = !q || exact ? options : options.filter((o) => o.toLowerCase().includes(q));
+  const [query, setQuery] = useState("");
+  useEffect(() => setQuery(""), [options]);
+  const q = query.trim().toLowerCase();
+  const list = !q ? options : options.filter((o) => o.toLowerCase().includes(q));
+  useLayoutEffect(() => {
+    const anchor = ref.current;
+    const menu = menuRef.current;
+    if (!open || !anchor || !menu) return;
+    const position = (event?: Event) => {
+      if (event?.target === menu) return;
+      const rect = anchor.getBoundingClientRect();
+      const width = document.documentElement.clientWidth;
+      const height = window.innerHeight;
+      if (rect.bottom <= 0 || rect.top >= height) {
+        setOpen(false);
+        return;
+      }
+      // Bound the list before placement so short viewports keep the input visible.
+      const room = Math.max(rect.top, height - rect.bottom) - 12;
+      menu.style.width = Math.min(rect.width, width - 16) + "px";
+      menu.style.maxHeight = Math.max(0, Math.min(240, room)) + "px";
+      const point = placePopover(rect, menu.getBoundingClientRect(), { width, height },
+        { gap: 4, edge: 8, align: "left" });
+      menu.style.left = point.left + "px";
+      menu.style.top = point.top + "px";
+    };
+    position();
+    window.addEventListener("resize", position);
+    window.addEventListener("scroll", position, true);
+    return () => {
+      window.removeEventListener("resize", position);
+      window.removeEventListener("scroll", position, true);
+    };
+  }, [open, options, query]);
   return (
-    <div className="relative" ref={ref}>
+    <div className="relative" ref={ref} onKeyDown={(e) => { if (e.key === "Escape") setOpen(false); }}>
       <input
+        id={inputId}
         value={value}
         onChange={(e) => {
+          setQuery(e.target.value);
           onChange(e.target.value);
           setOpen(true);
         }}
-        onFocus={() => setOpen(true)}
+        onFocus={() => { setQuery(""); setOpen(true); }}
         placeholder={placeholder}
         className={INPUT_CLS + " pr-9"}
         autoComplete="off"
@@ -149,30 +192,43 @@ function ComboBox({
       {options.length > 0 && (
         <button
           type="button"
-          onClick={() => setOpen((o) => !o)}
-          className="absolute right-2 top-1/2 -translate-y-1/2 text-text-tertiary px-1 leading-none"
+          onClick={() => { setQuery(""); setOpen((o) => !!q || !o); }}
+          className="absolute right-2 top-2 text-text-tertiary px-1 leading-none"
           aria-label={t("usage.expandOptions")}
         >
           <IconChevronDown width={16} height={16} />
         </button>
       )}
-      {open && list.length > 0 && (
-        <ul className="absolute left-0 right-0 mt-1 z-20 max-h-60 overflow-auto rounded-lg bg-bg-secondary border border-border shadow-md py-1">
-          {list.map((o) => (
-            <li key={o}>
-              <button
-                type="button"
-                onClick={() => {
-                  onChange(o);
-                  setOpen(false);
-                }}
-                className="w-full text-left px-3 py-2 text-caption text-text-primary hover:bg-bg-primary num"
-              >
-                {o}
-              </button>
-            </li>
-          ))}
-        </ul>
+      {open && list.length > 0 && createPortal(
+        <ul ref={menuRef} aria-label={ariaLabel} className="fixed z-50 overflow-y-auto overscroll-contain rounded-lg bg-bg-secondary border border-border shadow-md py-1">
+          {list.map((o) => {
+            const info = Object.prototype.hasOwnProperty.call(details, o) ? details[o] : undefined;
+            const price = info?.input != null && info.output != null
+              ? t("usage.tokenPrice", { input: info.input, output: info.output })
+              : t("usage.priceUnknown");
+            return (
+              <li key={o}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onChange(o);
+                    setOpen(false);
+                  }}
+                  className="w-full text-left px-3 py-2 text-caption text-text-primary hover:bg-bg-primary num"
+                >
+                  <span className="block break-all">{o}</span>
+                  <span className="block text-text-secondary">
+                    {info?.incompatible && t("usage.incompatibleApi")}
+                    {info?.go && "Go · "}
+                    {info?.credits || price}
+                    {info?.catalog && " · models.dev"}
+                  </span>
+                </button>
+              </li>
+            );
+          })}
+        </ul>,
+        document.body,
       )}
     </div>
   );
@@ -191,7 +247,25 @@ export function UsageOmniConfig() {
   const [apiKey, setApiKey] = useState("");
   const [showKey, setShowKey] = useState(false); // API Key 明文/密文切换(末端眼睛图标)
   const [model, setModel] = useState("");
-  const [models, setModels] = useState<string[]>([]);
+  const [allModels, setModels] = useState<string[]>([]);
+  const [mediaModels, setMediaModels] = useState<string[]>();
+  const [details, setDetails] = useState<ModelDetails>({});
+  const modelInputId = useId();
+  const [mediaOnly, setMediaOnly] = useState(false);
+  const models = mediaOnly && mediaModels ? mediaModels : allModels;
+  const modelRequest = useRef(0);
+
+  function resetModels() {
+    modelRequest.current++;
+    setModels([]);
+    setDetails({});
+    setMediaModels(undefined);
+    setMediaOnly(false);
+    setModelsLoading(false);
+    setModelsMsg(null);
+    setModelsErr(false);
+    setModelsErrCode(null);
+  }
   const [modelsLoading, setModelsLoading] = useState(false);
   const [modelsMsg, setModelsMsg] = useState<string | null>(null);
   const [modelsErr, setModelsErr] = useState(false); // modelsMsg 是否为错误(决定红色突出)
@@ -243,10 +317,7 @@ export function UsageOmniConfig() {
     setApiKey("");
     setShowKey(false);
     setModel("");
-    setModels([]);
-    setModelsMsg(null);
-    setModelsErr(false);
-    setModelsErrCode(null);
+    resetModels();
     setTestResult(null);
   }
 
@@ -258,10 +329,7 @@ export function UsageOmniConfig() {
     setApiKey("");
     setShowKey(false);
     setModel(p.model);
-    setModels([]);
-    setModelsMsg(null);
-    setModelsErr(false);
-    setModelsErrCode(null);
+    resetModels();
     setTestResult(null);
     void fetchModels(p.base_url, "", p.label);
   }
@@ -269,19 +337,23 @@ export function UsageOmniConfig() {
   // label 非空时:编辑态下未填新 key 也能让后端用该档案存档 key 拉模型(否则需 key 的厂商
   // 会回 bad_key,一打开编辑就误报红错)。
   async function fetchModels(bu: string, key: string, label?: string | null) {
+    const keepFilter = mediaOnly;
+    resetModels();
     if (!bu.trim()) return;
+    const request = modelRequest.current;
     setModelsLoading(true);
-    setModelsMsg(null);
-    setModelsErr(false);
-    setModelsErrCode(null);
     try {
       const res = await listOmniModels({
         base_url: bu.trim(),
         api_key: key.trim() || undefined,
         label: label || undefined,
       });
+      if (request !== modelRequest.current) return;
       if (res.ok) {
         setModels(res.models);
+        setMediaOnly(keepFilter && !!res.multimodal_models);
+        setDetails(res.model_details ?? {});
+        setMediaModels(res.multimodal_models);
         if (!res.models.length) setModelsMsg(t("usage.modelsEmptyResult"));
       } else {
         setModels([]);
@@ -292,12 +364,13 @@ export function UsageOmniConfig() {
         setModelsErrCode(isInfo ? null : (res.code ?? null));
       }
     } catch (e) {
+      if (request !== modelRequest.current) return;
       setModels([]);
       setModelsMsg(e instanceof Error ? e.message : t("usage.modelsFetchFailed"));
       setModelsErr(true);
       setModelsErrCode("unreachable"); // 网络/解析异常归为 Base URL 不可达
     } finally {
-      setModelsLoading(false);
+      if (request === modelRequest.current) setModelsLoading(false);
     }
   }
 
@@ -690,6 +763,7 @@ export function UsageOmniConfig() {
                       value={baseUrl}
                       onChange={(e) => {
                         setBaseUrl(e.target.value);
+                        resetModels();
                         setTestResult(null);
                       }}
                       onBlur={() => fetchModels(baseUrl, apiKey, editing)}
@@ -707,6 +781,7 @@ export function UsageOmniConfig() {
                         value={apiKey}
                         onChange={(e) => {
                           setApiKey(e.target.value);
+                          resetModels();
                           setTestResult(null);
                         }}
                         onBlur={() => fetchModels(baseUrl, apiKey, editing)}
@@ -736,21 +811,52 @@ export function UsageOmniConfig() {
                       </span>
                     ) : null}
                   </Field>
-                  <Field label={t("usage.modelLabel")}>
-                    <ComboBox
-                      value={model}
-                      onChange={(v) => {
-                        setModel(v);
-                        setTestResult(null);
-                      }}
-                      options={models}
-                      placeholder={
-                        modelsLoading
-                          ? t("usage.modelComboPlaceholderLoading")
-                          : t("usage.modelComboPlaceholder")
-                      }
-                      ariaLabel={t("usage.modelLabel")}
-                    />
+                  <div className="min-w-0">
+                    <div className="mb-1 flex flex-wrap items-center justify-between gap-x-2 text-caption text-text-secondary">
+                      <label htmlFor={modelInputId}>{t("usage.modelLabel")}</label>
+                      {mediaModels && (
+                        <label className="inline-flex cursor-pointer items-center gap-1.5">
+                          <input
+                            type="checkbox"
+                            checked={mediaOnly}
+                            onChange={(e) => setMediaOnly(e.target.checked)}
+                          />
+                          {t("usage.mediaOnly")}
+                          <span className="num text-text-tertiary">{mediaModels.length}/{allModels.length}</span>
+                        </label>
+                      )}
+                    </div>
+                    <div className="flex items-stretch gap-2">
+                      <div className="min-w-0 flex-1">
+                        <ComboBox
+                          inputId={modelInputId}
+                          value={model}
+                          onChange={(v) => {
+                            setModel(v);
+                            setTestResult(null);
+                          }}
+                          options={models}
+                          details={details}
+                          placeholder={
+                            modelsLoading
+                              ? t("usage.modelComboPlaceholderLoading")
+                              : t("usage.modelComboPlaceholder")
+                          }
+                          ariaLabel={t("usage.modelLabel")}
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        title={t("usage.refreshModels")}
+                        aria-label={t("usage.refreshModels")}
+                        disabled={!baseUrl.trim() || modelsLoading}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => void fetchModels(baseUrl, apiKey, editing)}
+                        className="inline-flex w-9 shrink-0 items-center justify-center rounded-lg border border-border text-text-secondary hover:bg-bg-primary disabled:opacity-50"
+                      >
+                        <IconRefresh width={16} height={16} className={modelsLoading ? "animate-spin" : ""} />
+                      </button>
+                    </div>
                     <span
                       className={`text-caption mt-1 block ${
                         modelErrHere ? "text-error" : "text-text-tertiary"
@@ -762,11 +868,14 @@ export function UsageOmniConfig() {
                           ? `✗ ${modelsMsg}`
                           : !modelsErr && modelsMsg
                             ? modelsMsg
-                            : models.length
+                            : allModels.length
                               ? t("usage.modelsCount", { n: models.length })
                               : t("usage.modelsHint")}
                     </span>
-                  </Field>
+                    {allModels.length > 0 && !mediaModels && (
+                      <span className="text-caption mt-1 block text-text-tertiary">{t("usage.noImageInfo")}</span>
+                    )}
+                  </div>
                   <div className="md:col-span-2 pt-1 flex items-center gap-3 flex-wrap">
                     <button
                       type="button"

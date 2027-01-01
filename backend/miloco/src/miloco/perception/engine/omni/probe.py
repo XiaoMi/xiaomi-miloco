@@ -38,7 +38,57 @@ _VERTEX_HOST_SUFFIX = "-aiplatform.googleapis.com"
 _VERTEX_NATIVE_PATH_SEG = "publishers"
 
 
-def _parse_model_ids(payload: Any, *, prefer_native: bool) -> list[str]:
+def _supports_media_input(item: dict[str, Any]) -> bool | None:
+    """Image input plus text output, when the provider declares output types."""
+    api = item.get("api")
+    if isinstance(item.get("go"), dict) and isinstance(api, dict) and api:
+        if "chat-completions" not in api:
+            return False
+    for source in (item, item.get("architecture"), item.get("modalities")):
+        if not isinstance(source, dict):
+            continue
+        outputs = source.get("output_modalities") or source.get("output")
+        if isinstance(outputs, list) and outputs and "text" not in outputs:
+            return False
+        for field in ("input_modalities", "inputModalities", "input"):
+            values = source.get(field)
+            if isinstance(values, list) and values and all(isinstance(v, str) for v in values):
+                return any(v.lower().split("/")[0] == "image" for v in values)
+    for source in (item, item.get("_meta")):
+        if isinstance(source, dict):
+            for flag in ("supportsImages", "supports_image_in"):
+                if isinstance(source.get(flag), bool):
+                    return source[flag]
+    return None
+
+
+def _model_details(item: dict[str, Any]) -> dict[str, Any]:
+    info: dict[str, Any] = {}
+    api = item.get("api")
+    if isinstance(item.get("go"), dict) and isinstance(api, dict):
+        info["go"] = True
+        info["incompatible"] = bool(api) and "chat-completions" not in api
+    credits = item.get("credits")
+    if isinstance(credits, str) and len(credits) < 40:
+        info["credits"] = credits
+    cost = item.get("cost")
+    if isinstance(cost, dict) and info.get("go"):
+        text_cost = cost.get("text")
+        if isinstance(text_cost, dict):
+            for key in ("input", "output"):
+                part = text_cost.get(key)
+                if not isinstance(part, dict) or part.get("unit", "token") != "token":
+                    continue
+                value = part.get("price")
+                if type(value) in (float, int) and 0 <= value < 1e9:
+                    info[key] = value
+    return info
+
+
+def _parse_model_ids(
+    payload: Any, *, prefer_native: bool, media: dict[str, bool] | None = None,
+    details: dict[str, Any] | None = None, catalog: dict[str, Any] | None = None,
+) -> list[str]:
     """从模型列表响应里抽 model id,认识的几种形态都试。
 
     认识三种形态:Gemini 原生 ``{models:[{name}]}``、Vertex 的 ``{publisherModels:[{name}]}``
@@ -74,6 +124,18 @@ def _parse_model_ids(payload: Any, *, prefer_native: bool) -> list[str]:
             mid = norm(str(raw))
             if mid:
                 out.append(mid)
+                extra = (catalog or {}).get(mid, {})
+                merged = {**extra, **m}
+                if details is not None:
+                    info = _model_details(merged)
+                    if extra:
+                        info["catalog"] = True
+                    if info:
+                        details[mid] = info
+                if media is not None:
+                    supported = _supports_media_input(merged)
+                    if supported is not None:
+                        media[mid] = supported or media.get(mid, False)
         return out
 
     native = [
@@ -231,7 +293,18 @@ async def fetch_models(base_url: str, api_key: str) -> dict[str, Any]:
         # 解析与排序一起放进 try:响应体不是 JSON 时 r.json() 会抛,逃出去会让本接口 500。
         # 排序本身靠 _parse_model_ids「恒产非空字符串」的产出保证不抛,一并纳入只是防后续改动。
         try:
-            models = sorted(_parse_model_ids(r.json(), prefer_native=is_gemini))
+            media: dict[str, bool] = {}
+            details: dict[str, Any] = {}
+            catalog = None
+            models = sorted(_parse_model_ids(
+                r.json(), prefer_native=is_gemini, media=media, details=details, catalog=catalog
+            ))
+            result: dict[str, Any] = {"ok": True, "models": models}
+            if media:
+                result["multimodal_models"] = sorted(mid for mid, ok in media.items() if ok)
+            if details:
+                result["model_details"] = details
+            return result
         except Exception:  # noqa: BLE001
             models = []
         return {"ok": True, "models": models}
@@ -313,31 +386,33 @@ async def _probe_stream_chat(
 
 
 async def probe_chat(model: str, base_url: str, api_key: str) -> dict[str, Any]:
-    """极简 chat 探测(max_tokens=1)真校验模型是否可用。
-
-    走 provider adapter 生成 body,兼容不同 provider 的强制要求(Qwen 强制
-    stream=True + modalities=["text"])。之前硬编码非流式 body 打 Qwen 会被
-    400/422 判成 rejected_authed,合法配置反而进 OPEN_CONFIG。
-    """
+    """Probe a text turn without applying production sampling or thinking controls."""
     base, err = _normalize_base_url(base_url)
     if err is not None:
         return {"ok": False, "code": "unreachable", "message": err}
-    # 延迟 import 避免 probe 被 wire 时循环拉起 provider (provider 只依赖标准库,
-    # 但保险起见延后到函数内)。
     from miloco.perception.engine.omni.provider import (
+        GeminiAdapter,
+        QwenOmniAdapter,
         build_request_headers,
         get_adapter,
     )
 
     adapter = get_adapter(model)
-    body = adapter.build_request_body(
-        [{"role": "user", "content": "ping"}],
-        model=model,
-        max_tokens=1,
-        temperature=0.0,
-        top_p=1.0,
-        stream=False,  # 请求非流式;adapter 若强制 stream=True (Qwen) 会覆盖
-    )
+    body: dict[str, Any]
+    if isinstance(adapter, GeminiAdapter):
+        body = {
+            "contents": [{"role": "user", "parts": [{"text": "ping"}]}],
+            "generationConfig": {"maxOutputTokens": 1},
+        }
+    else:
+        body = {
+            "model": model,
+            "messages": [{"role": "user", "content": "ping"}],
+            "max_tokens": 1,
+        }
+        # Qwen-VL and Qwen-Omni share a runtime adapter, but only Omni needs SSE.
+        if isinstance(adapter, QwenOmniAdapter) and "omni" in model.lower():
+            body.update(stream=True, modalities=["text"])
     forced_stream = body.get("stream", False)
     url = adapter.endpoint(base, model, stream=forced_stream)
     # 统一走 provider 特化鉴权，并确保 probe 与运行时发送相同的附加头。
@@ -429,7 +504,7 @@ async def probe_chat(model: str, base_url: str, api_key: str) -> dict[str, Any]:
             "code": "rejected_authed",
             "status": r.status_code,
             "latency_ms": latency_ms,
-            "message": "已连接，但请求被拒绝（模型名或 API Key 可能有误）",
+            "message": "请求被拒绝，请检查接口类型、模型权限及参数",
         }
     if r.status_code == 429:
         # 429 不加分支时会掉到 http_error 兜底,后果:上层用 http_error 走 _default cap

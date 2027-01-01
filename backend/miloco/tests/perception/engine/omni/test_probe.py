@@ -828,3 +828,71 @@ async def test_probe_omni_keeps_get_auth_and_chat_runtime_headers(monkeypatch):
     assert len(sent) == 1
     assert sent[0]["headers"] == build_request_headers(get_adapter(model), base, "sk-x")
     assert sent[0]["headers"]["x-opencode-session"].startswith("ses_")
+
+
+async def test_fetch_models_filters_only_declared_media_inputs(monkeypatch):
+    items = [
+        {"id": "org/vision", "architecture": {"input_modalities": ["text", "image"]}},
+        {"id": "video", "inputModalities": ["video"]},
+        {"id": "audio", "input_modalities": ["audio"]},
+        {"id": "bridge", "_meta": {"supportsImages": True}},
+        {"id": "output", "input_modalities": ["text"], "output_modalities": ["image"]},
+        {"id": "vision-unknown", "architecture": None, "input_modalities": "image"},
+    ]
+    monkeypatch.setattr(
+        probe.httpx, "AsyncClient", _fake_async_client(resp=_FakeResp(200, {"data": items}))
+    )
+    result = await probe.fetch_models("https://ok/v1", "sk-x")
+    assert result["models"] == sorted(item["id"] for item in items)
+    assert result["multimodal_models"] == ["bridge", "org/vision"]
+
+
+async def test_fetch_models_explicit_text_only(monkeypatch):
+    payload = {"models": [{"name": "models/chat", "inputModalities": ["text"]}]}
+    monkeypatch.setattr(
+        probe.httpx, "AsyncClient", _fake_async_client(resp=_FakeResp(200, payload))
+    )
+    result = await probe.fetch_models("https://generativelanguage.googleapis.com/v1", "k")
+    assert result == {"ok": True, "models": ["chat"], "multimodal_models": []}
+
+
+async def test_image_catalog_uses_input_types_and_chat_compatibility(monkeypatch):
+    items = [
+        {"id": "image", "modalities": {"input": ["image/jpeg"], "output": ["text"]}},
+        {"id": "nested", "modalities": {"input_modalities": ["image"]}},
+        {"id": "generator", "modalities": {"input": ["image"], "output": ["video"]}},
+        {"id": "voice", "input_modalities": ["audio"]},
+        {"id": "video", "input_modalities": ["video"]},
+        {"id": "bridge", "supportsImages": True, "credits": "x0.00 credits"},
+        {
+            "id": "other-api",
+            "go": {},
+            "api": {"messages": {}},
+            "modalities": {"input": ["image/png"]},
+            "cost": {"text": {"input": {"price": 0}, "output": {"price": 1.2}}},
+        },
+    ]
+    monkeypatch.setattr(
+        probe.httpx, "AsyncClient", _fake_async_client(resp=_FakeResp(200, {"data": items}))
+    )
+    result = await probe.fetch_models("https://ok/v1", "k")
+    assert result["multimodal_models"] == ["bridge", "image", "nested"]
+    assert result["model_details"]["bridge"]["credits"] == "x0.00 credits"
+    assert result["model_details"]["other-api"] == {
+        "go": True, "incompatible": True, "input": 0, "output": 1.2
+    }
+
+
+async def test_probe_omits_production_controls(monkeypatch):
+    sent = []
+    monkeypatch.setattr(
+        probe.httpx, "AsyncClient", _fake_async_client(_FakeResp(200), sent=sent)
+    )
+    for model in ("kimi-k3.2-flash", "qwen3-vl", "doubao", "hy4.1-flash"):
+        result = await probe.probe_chat(model, "https://ok/v1", "k")
+        assert result["ok"]
+        assert sent[-1]["json"] == {
+            "model": model, "messages": [{"role": "user", "content": "ping"}], "max_tokens": 1
+        }
+    await probe.probe_chat("gemini-2.5-pro", "https://ok/v1", "k")
+    assert sent[-1]["json"]["generationConfig"] == {"maxOutputTokens": 1}
